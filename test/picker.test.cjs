@@ -9,7 +9,7 @@ const picker = require('../media/picker.js');
 test('picker.js exports pure helpers under node', () => {
   for (const key of ['cardName', 'effortLabel', 'filterNorm', 'groupCards', 'groupFusion', 'prefillFusion',
     'defaultVariant', 'pairingTag', 'fusionPairLabel', 'triggerSelectionUid', 'triggerPairText',
-    'acceptTriggerTextNode']) {
+    'acceptTriggerTextNode', 'matchByEffortName', 'slotCardKey', 'reorderShared', 'dropSubset', 'migrateLegacyKeys']) {
     assert.equal(typeof picker[key], 'function', key);
   }
   assert.deepEqual(picker.TRIGGER_LABEL_DELAYS, [60, 300, 1000, 2500]);
@@ -96,39 +96,65 @@ test('groupFusion keeps BYOK effort variants in one family card', () => {
   ];
   const natives = new Map([['swe-2-high', { modelUid: 'swe-2-high', familyUid: 'fam-swe2', familyLabel: 'SWE-2', familyMetadata: { Effort: { order: 3, name: 'High' } } }]]);
   const cards = picker.groupFusion(candidates, natives);
-  const opus = cards.find(card => card.cardKey.includes('byok:p:claude-opus-5-5'));
-  assert.equal(opus.variants.length, 2);
-  assert.deepEqual(opus.cells.map(cell => cell.label), ['H']);
-  const swe = cards.find(card => card.providerName === 'Devin');
-  assert.equal(swe.name, 'SWE');
-  assert.deepEqual(swe.cells.map(cell => cell.label), ['H'], 'native effort name comes from familyMetadata');
+  const opus = cards.find(card => card.prefKey === 'opus|5.5|');
+  assert.equal(opus.cardKey, 'opus|5.5|', 'cardKey is the canonical single-mode key');
+  const magpie = opus.families.find(family => family.providerName === 'Magpie');
+  assert.equal(magpie.key, 'b:byok:p:claude-opus-5-5', 'family keeps the old per-provider key');
+  assert.equal(magpie.variants.length, 2);
+  assert.deepEqual(magpie.cells.map(cell => cell.label), ['H']);
+  const swe = cards.find(card => card.prefKey === 'swe|2|');
+  const devin = swe.families.find(family => family.providerName === 'Devin');
+  assert.equal(devin.key, 'n:fam-swe2');
+  assert.deepEqual(devin.cells.map(cell => cell.label), ['H'], 'native effort name comes from familyMetadata');
 });
 
-test('groupFusion keeps the pre-suffix prefKey for effort-only BYOK families', () => {
+test('groupFusion merges native and BYOK variants of the same model into one card', () => {
+  const candidates = [
+    { ref: { kind: 'native', uid: 'claude-opus-5-5-medium' }, label: 'Claude Opus 5.5 Medium', providerName: 'Devin',
+      effort: 'Medium', effortOrder: 1, familyLabel: 'Claude Opus 5.5', familyKey: 'claude-opus-5-5' },
+    { ref: { kind: 'byok', uid: 'dmp-openrouter-opus-0' }, label: 'OpenRouter · Claude Opus 5.5', providerName: 'OpenRouter',
+      effort: null, familyLabel: 'Claude Opus 5.5', legacyFamilyLabel: 'Claude Opus 5.5', familyKey: 'byok:openrouter:claude-opus-5-5' },
+  ];
+  const cards = picker.groupFusion(candidates, new Map());
+  assert.equal(cards.length, 1, 'native Opus + BYOK Opus are one card');
+  assert.equal(cards[0].prefKey, 'opus|5.5|');
+  assert.equal(cards[0].cardKey, 'opus|5.5|');
+  assert.deepEqual(cards[0].families.map(family => family.providerName), ['Devin', 'OpenRouter'],
+    'family order is first-seen candidate order');
+  assert.deepEqual(cards[0].families.map(family => family.key), ['n:claude-opus-5-5', 'b:byok:openrouter:claude-opus-5-5']);
+});
+
+test('groupFusion BYOK cards use the same prefKey as single-mode cards', () => {
   const { buildCatalog } = require('../src/catalog.cjs');
   const { candidates } = require('../src/picker-api.cjs');
   const config = { providers: [{ id: 'p', name: 'Legacy',
-    models: [{ id: 'legacy-model', label: 'Legacy Model', efforts: ['high'] }] }] };
-  const leads = candidates(buildCatalog(config), config).leads.filter(c => c.ref.kind === 'byok');
-  assert.equal(leads.length, 1, 'a single high-effort route, no null default');
-  const cards = picker.groupFusion(leads, new Map());
-  const byok = cards.filter(card => card.byok);
-  assert.equal(byok.length, 1);
-  const card = byok[0];
-  assert.equal(card.familyLabel, 'Legacy Model', 'display title drops the effort word');
-  const oldKey = 'legacy||model high';
-  assert.equal(card.prefKey, picker.cardKey(picker.cardName('Legacy Model High')),
-    'prefKey keeps the pre-strip naming basis so stored prefs still resolve');
-  assert.equal(card.prefKey, oldKey);
-  const prefs = { order: [oldKey], favorites: [oldKey], hidden: [oldKey], aliases: { [oldKey]: '旧别名' } };
-  const ranked = picker.arrangeCards([{ prefKey: 'other||', cardKey: 'b:other', byok: true, variants: [] }, card],
-    { order: [oldKey], favorites: [], hidden: [], aliases: {} }, true);
-  assert.equal(ranked[0].prefKey, oldKey, 'order resolves the old key');
-  const arranged = picker.arrangeCards([card], prefs, true);
-  assert.equal(arranged[0].favorite, true, 'favorites resolve the old key');
-  assert.equal(arranged[0].hidden, false, 'BYOK cards stay exempt from prefs.hidden');
-  assert.equal(picker.hidesCard({ prefKey: oldKey, byok: false }, new Set(prefs.hidden)), true,
-    'the restored key still hides a non-BYOK card');
+    models: [
+      { id: 'legacy-model', label: 'Legacy Model', efforts: ['high'] },
+      { id: 'multi-model', label: 'Multi Model', efforts: [null, 'low', 'high'] },
+    ] }] };
+  const catalog = buildCatalog(config);
+  const fusionCards = picker.groupFusion(candidates(catalog, config).leads, new Map())
+    .filter(card => card.families.some(family => family.byok));
+  assert.equal(fusionCards.length, 2, 'effort-only and multi-effort models are separate cards');
+  const state = { byok: {} };
+  const models = [];
+  for (const route of Object.values(catalog.routes)) {
+    state.byok[route.uid] = { providerId: route.providerId, providerName: 'Legacy', modelId: route.model,
+      label: route.label, effort: route.effort };
+    models.push({ modelUid: route.uid, label: route.label });
+  }
+  const singleCards = picker.groupCards(models, state);
+  for (const fusionCard of fusionCards) {
+    const family = fusionCard.families.find(item => item.byok);
+    const single = singleCards.find(card => card.families.some(item =>
+      item.byok && item.providerId === family.providerId && item.modelId === family.modelId));
+    assert.ok(single, 'matching single-mode card exists for ' + family.modelId);
+    assert.equal(fusionCard.prefKey, single.prefKey, family.modelId + ' has identical cross-tab identity');
+    assert.equal(fusionCard.cardKey, fusionCard.prefKey);
+  }
+  const legacy = fusionCards.find(card => card.families.some(family => family.modelId === 'legacy-model'));
+  assert.equal(legacy.prefKey, picker.cardKey(picker.cardName('legacy-model')));
+  assert.equal(legacy.families[0].familyLabel, 'Legacy Model', 'display title still drops the effort word');
 });
 
 test('prefillFusion parses dmp slots and official fusion uids', () => {
@@ -237,7 +263,7 @@ test('trigger label refresh is delayed independently of panelState and bound per
     source.indexOf('const themeObserver'));
   const bind = source.slice(source.indexOf('function bind()'), source.indexOf('function scheduleBind'));
   const menus = source.slice(source.indexOf('function bindMenus'), source.indexOf('function refreshTriggerLabels'));
-  const fusionCard = source.slice(source.indexOf('function buildFusionCard'), source.indexOf('function slotChip'));
+  const fusionCard = source.slice(source.indexOf('function buildUnifiedCard'), source.indexOf('function slotChip'));
 
   assert.ok(select.includes('scheduleDelayedTriggerLabels'),
     'selectModel must re-read labels after ACP, not only on the next frame');
@@ -256,11 +282,13 @@ test('trigger label refresh is delayed independently of panelState and bound per
   assert.ok(bind.includes('observeTriggerLabel(button)'));
   assert.ok(menus.includes('scheduleDelayedTriggerLabels'),
     'native-menu selection also schedules the delayed label refresh');
-  assert.ok(fusionCard.includes("activeSlot === 'sidekick' && !blocked && costVariant?.ref"),
+  assert.ok(fusionCard.includes("activeSlot === 'sidekick' && !occupied && costVariant?.ref"),
     'blocked lead cards in the sidekick slot do not get 官方/非官方 tags');
   assert.ok(!source.includes('此组合下 lead') && !source.includes('消耗更多 lead'),
     'unofficial-pair copy uses 主模型, not English lead');
-  assert.match(source, /非官方配对：主模型可能承担更多工作/);
+  assert.ok(source.includes('dmp-pair-warn'), 'unofficial pairing is a warning-styled pair tag');
+  assert.ok(source.includes('UNOFFICIAL_PAIR_HINT'), 'warning copy remains the tag tooltip');
+  assert.ok(!source.includes('dmp-warn'), 'the footer warning element is gone');
 });
 
 test('filterNorm ignores case, dashes, dots and spaces so gpt5 finds GPT-5', () => {
@@ -269,20 +297,6 @@ test('filterNorm ignores case, dashes, dots and spaces so gpt5 finds GPT-5', () 
   assert.equal(picker.filterMatch('opus', ['Claude Opus 5.5']), true);
   assert.equal(picker.filterMatch('', ['anything']), true);
   assert.equal(picker.filterMatch('zzz', ['Claude Opus 5.5']), false);
-});
-
-test('underlyingKey groups BYOK effort variants but keys natives per uid', () => {
-  const candidates = { leads: [{ ref: { kind: 'byok', uid: 'dmp-x-1' }, familyKey: 'byok:p:m' }],
-    sidekicks: [{ ref: { kind: 'byok', uid: 'dmp-x-2' }, familyKey: 'byok:p:m' }] };
-  assert.equal(picker.underlyingKey({ kind: 'byok', uid: 'dmp-x-1' }, candidates),
-    picker.underlyingKey({ kind: 'byok', uid: 'dmp-x-2' }, candidates));
-  assert.notEqual(picker.underlyingKey({ kind: 'native', uid: 'a' }, candidates),
-    picker.underlyingKey({ kind: 'native', uid: 'b' }, candidates));
-  const twoProviders = { leads: [{ ref: { kind: 'byok', uid: 'dmp-p-1' }, familyKey: 'byok:p:m' }],
-    sidekicks: [{ ref: { kind: 'byok', uid: 'dmp-r-1' }, familyKey: 'byok:r:m' }] };
-  assert.notEqual(picker.underlyingKey({ kind: 'byok', uid: 'dmp-p-1' }, twoProviders),
-    picker.underlyingKey({ kind: 'byok', uid: 'dmp-r-1' }, twoProviders),
-    'same modelId under different providers is NOT the same underlying model');
 });
 
 test('groupCards aggregates real Devin families: deduped cells + toggle switches', () => {
@@ -323,17 +337,19 @@ test('groupCards aggregates real Devin families: deduped cells + toggle switches
 test('groupFusion groups real native lead candidates per family', () => {
   const candidates = JSON.parse(fs.readFileSync(path.resolve(__dirname, 'fixtures/real-fusion-candidates.json'), 'utf8'));
   const cards = picker.groupFusion(candidates.leads, new Map());
-  const fable = cards.find(card => card.familyLabel === 'Claude Fable 5.2');
+  const familyOf = label => cards.find(card => card.families.some(family => family.familyLabel === label))?.families[0];
+  const fableCard = cards.find(card => card.families.some(family => family.familyLabel === 'Claude Fable 5.2'));
+  const fable = fableCard?.families[0];
   assert.ok(fable, 'Claude Fable 5.2 variants collapse into one card');
-  assert.equal(fable.name, 'Fable');
-  assert.equal(fable.version, '5.2');
+  assert.equal(fableCard.name, 'Fable');
+  assert.equal(fableCard.version, '5.2');
   assert.deepEqual(fable.cells.map(cell => cell.label), ['L', 'M', 'H', 'xH', 'Max'],
     'cells ordered by candidate effortOrder');
   assert.equal(fable.variants.length, 5);
-  const astra = cards.find(card => card.familyLabel === 'GPT-6.2 Astra');
-  assert.equal(astra.name, 'Astra');
-  assert.equal(astra.version, '6.2');
-  assert.equal(astra.variant, '', 'no "High Thinking" variant text');
+  const astraCard = cards.find(card => card.families.some(family => family.familyLabel === 'GPT-6.2 Astra'));
+  assert.equal(astraCard.name, 'Astra');
+  assert.equal(astraCard.version, '6.2');
+  assert.equal(astraCard.variant, '', 'no "High Thinking" variant text');
   assert.ok(!cards.some(card => /Thinking/.test(card.variant || '')));
 });
 
@@ -351,8 +367,6 @@ test('groupCards treats credit models with tier free as free', () => {
 test('groupFusion falls back to visibleModelConfigs when candidates lack family fields', () => {
   const vmc = JSON.parse(fs.readFileSync(path.resolve(__dirname, 'fixtures/real-vmc.json'), 'utf8'));
   const index = new Map(vmc.map(model => [model.modelUid, model]));
-  // Live-backend shape before the whitelist fix: no familyLabel/effortOrder,
-  // familyKey is just the uid — one candidate per effort variant.
   const effortOf = { low: 'Low', medium: 'Medium', high: 'High', xhigh: 'XHigh', max: 'Max' };
   const candidates = ['claude-opus-5-5-low', 'claude-opus-5-5-medium', 'claude-opus-5-5-high',
     'claude-opus-5-5-xhigh', 'claude-opus-5-5-max', 'claude-opus-5-5-medium-fast']
@@ -361,10 +375,11 @@ test('groupFusion falls back to visibleModelConfigs when candidates lack family 
         providerName: 'Devin', effort: effortOf[suffix.replace('-fast', '')], familyKey: uid }; });
   const cards = picker.groupFusion(candidates, index);
   assert.equal(cards.length, 1, 'all efforts collapse into one family card');
-  assert.equal(cards[0].familyLabel, 'Claude Opus 5.5');
+  const family = cards[0].families[0];
+  assert.equal(family.familyLabel, 'Claude Opus 5.5');
   assert.equal(cards[0].name, 'Opus');
-  assert.deepEqual(cards[0].cells.map(cell => cell.label), ['L', 'M', 'H', 'xH', 'Max']);
-  assert.deepEqual(cards[0].toggles, ['Fast Mode']);
+  assert.deepEqual(family.cells.map(cell => cell.label), ['L', 'M', 'H', 'xH', 'Max']);
+  assert.deepEqual(family.toggles, ['Fast Mode']);
 });
 
 test('pickFusionSlots prefers the current fusion value, then the saved draft', () => {
@@ -411,24 +426,21 @@ test('sanitizePrefs normalizes arrays, dedupes, and caps aliases at 40 chars', (
   assert.deepEqual(picker.sanitizePrefs('junk'), { order: [], favorites: [], hidden: [], aliases: {} });
 });
 
-test('prefSets migrates legacy flat prefs into three independent lists', () => {
-  const data = { prefs: { order: ['a', 'b'], favorites: ['a'], hidden: ['h'], aliases: { a: 'A' } } };
-  const sets = picker.prefSets(data);
-  assert.deepEqual(sets.single, { order: ['a', 'b'], favorites: ['a'], hidden: ['h'], aliases: { a: 'A' } });
-  assert.deepEqual(sets.lead, { order: ['a', 'b'], favorites: ['a'], hidden: [], aliases: { a: 'A' } },
-    'fusion lists seed from single minus hidden');
-  assert.deepEqual(sets.sidekick, sets.lead);
-  sets.lead.order.push('x'); sets.lead.aliases.b = 'B'; sets.lead.favorites.push('z');
-  assert.deepEqual(sets.single.order, ['a', 'b'], 'fusion lists share no arrays with single');
-  assert.deepEqual(sets.single.aliases, { a: 'A' });
-  assert.deepEqual(sets.sidekick.order, ['a', 'b'], 'the two fusion lists share no arrays either');
-  // Stored fusionPrefs win over the seed and keep their own hidden keys.
-  const stored = picker.prefSets({ prefs: { order: ['s'] },
-    fusionPrefs: { lead: { order: ['l'], hidden: ['lh'] }, sidekick: { favorites: ['f'] } } });
-  assert.deepEqual(stored.lead.order, ['l']);
-  assert.deepEqual(stored.lead.hidden, ['lh']);
-  assert.deepEqual(stored.sidekick.favorites, ['f']);
-  assert.deepEqual(picker.prefSets(null).single, { order: [], favorites: [], hidden: [], aliases: {} });
+test('mergePrefs keeps one shared list and migrates legacy fusion favorites and aliases', () => {
+  const merged = picker.mergePrefs({
+    prefs: { order: ['a', 'b'], favorites: ['a'], hidden: ['h'], aliases: { a: 'A', keep: 'Base' } },
+    fusionPrefs: {
+      lead: { order: ['ignored'], favorites: ['a', 'lead'], hidden: ['ignored-hide'], aliases: { a: 'Lead loses', leadOnly: 'Lead' } },
+      sidekick: { favorites: ['side'], aliases: { keep: 'Side loses', sideOnly: 'Side' } },
+    },
+  });
+  assert.deepEqual(merged.order, ['a', 'b'], 'legacy fusion ordering is not merged');
+  assert.deepEqual(merged.hidden, ['h'], 'hidden keys stay the shared base list');
+  assert.deepEqual(merged.favorites, ['a', 'lead', 'side'], 'favorites are the union');
+  assert.deepEqual(merged.aliases, { a: 'A', keep: 'Base', leadOnly: 'Lead', sideOnly: 'Side' },
+    'base aliases win; fusion aliases only fill missing keys');
+  assert.deepEqual(picker.mergePrefs(null), { order: [], favorites: [], hidden: [], aliases: {} });
+  assert.deepEqual(picker.mergePrefs({}), { order: [], favorites: [], hidden: [], aliases: {} });
 });
 
 test('appendNewKeys appends unseen keys in order and returns the same array otherwise', () => {
@@ -485,6 +497,162 @@ test('mergeSubsetOrder folds a reordered visible subset back into the full order
   assert.deepEqual(picker.mergeSubsetOrder(full, ['e', 'b', 'd']), ['a', 'e', 'c', 'b', 'd']);
 });
 
+test('matchByEffortName matches names across family-local effort orders', () => {
+  const nativeFamily = { toggles: [], variants: [
+    { uid: 'native-low', effort: 'Low', effortOrder: 0, toggles: {} },
+    { uid: 'native-medium', effort: 'Medium', effortOrder: 1, toggles: {} },
+    { uid: 'native-high', effort: 'High', effortOrder: 2, toggles: {} },
+  ] };
+  const byokFamily = { toggles: [], variants: [
+    { uid: 'byok-default', effort: null, effortOrder: 0, toggles: {} },
+    { uid: 'byok-low', effort: 'low', effortOrder: 1, toggles: {} },
+    { uid: 'byok-medium', effort: 'medium', effortOrder: 2, toggles: {} },
+    { uid: 'byok-high', effort: 'high', effortOrder: 3, toggles: {} },
+  ] };
+  assert.equal(picker.matchByEffortName(byokFamily, nativeFamily.variants[1].effort, nativeFamily.variants[1].toggles).uid, 'byok-medium');
+  assert.equal(picker.matchByEffortName(byokFamily, 'missing-effort', {}).uid, 'byok-default',
+    'missing target effort falls back to the target family default');
+  assert.equal(picker.matchByEffortName(byokFamily, null, {}).uid, 'byok-default');
+  const toggled = { toggles: ['fast'], variants: [
+    { uid: 'plain', effort: 'high', toggles: { fast: 0 } },
+    { uid: 'fast', effort: 'high', toggles: { fast: 1 } },
+  ] };
+  assert.equal(picker.matchByEffortName(toggled, 'High', { fast: 1 }).uid, 'fast',
+    'same-effort exact toggle state wins');
+  assert.equal(picker.matchByEffortName(toggled, 'High', { fast: 0 }).uid, 'plain');
+  assert.equal(picker.matchByEffortName({ toggles: [], variants: [{ uid: 'off', effort: 'off', toggles: {} }] }, 'none', {}).uid, 'off',
+    'none and off normalize to the same effort');
+});
+
+test('slotCardKey resolves occupancy across lead and sidekick candidate cards', () => {
+  const leadCandidates = [
+    { ref: { kind: 'native', uid: 'native-opus-lead-only' }, label: 'Claude Opus 5.5 High', providerName: 'Devin',
+      effort: 'High', effortOrder: 2, familyLabel: 'Claude Opus 5.5', familyKey: 'claude-opus-5-5' },
+  ];
+  const sidekickCandidates = [
+    { ref: { kind: 'byok', uid: 'dmp-p-opus' }, label: 'Claude Opus 5.5', providerName: 'Magpie',
+      effort: null, familyLabel: 'Claude Opus 5.5', familyKey: 'byok:p:claude-opus-5-5' },
+  ];
+  const leadCards = picker.groupFusion(leadCandidates, new Map());
+  const sidekickCards = picker.groupFusion(sidekickCandidates, new Map());
+  assert.equal(picker.slotCardKey(leadCandidates[0].ref, leadCards, sidekickCards), 'opus|5.5|');
+  assert.equal(picker.slotCardKey(sidekickCandidates[0].ref, sidekickCards, leadCards), 'opus|5.5|',
+    'lead-only native and sidekick BYOK variants resolve to the same card key');
+  assert.equal(picker.slotCardKey({ kind: 'native', uid: 'missing' }, leadCards, sidekickCards), null);
+  assert.equal(picker.slotCardKey(null, leadCards, sidekickCards), null);
+});
+
+test('reorderShared keeps off-screen keys in their existing positions', () => {
+  assert.deepEqual(picker.reorderShared(['gemini', 'opus', 'kimi'], ['opus', 'kimi'], 1, 0, 'before'),
+    ['gemini', 'kimi', 'opus']);
+});
+
+test('dropSubset scopes reordering to the source favorite group', () => {
+  const visible = [
+    { prefKey: 'B', favorite: true },
+    { prefKey: 'C', favorite: true },
+    { prefKey: 'A', favorite: false },
+  ];
+  assert.deepEqual(picker.dropSubset(visible, 'C'), ['B', 'C']);
+  const subset = picker.dropSubset(visible, 'C');
+  assert.deepEqual(picker.reorderShared(['A', 'X', 'B', 'C'], subset, subset.indexOf('C'), subset.indexOf('B'), 'before'),
+    ['A', 'X', 'C', 'B'], 'only the visible favorites swap slots; filtered and non-favorite keys keep theirs');
+});
+
+test('migrateLegacyKeys uses the first candidate per family and avoids effort-label collisions', () => {
+  const baseDefault = { ref: { kind: 'byok', uid: 'dmp-p-sol-0' }, label: 'P · GPT-5.6 Sol', providerName: 'P',
+    familyKey: 'byok:p:gpt-5.6-sol', familyLabel: 'GPT-5.6 Sol', effort: null };
+  const baseHigh = { ...baseDefault, ref: { kind: 'byok', uid: 'dmp-p-sol-1' }, label: 'P · GPT-5.6 Sol High Thinking',
+    familyLabel: 'GPT-5.6 Sol High Thinking', effort: 'high' };
+  const preset = { ref: { kind: 'byok', uid: 'dmp-p-sol-high-0' }, label: 'P · GPT-5.6 Sol High', providerName: 'P',
+    familyKey: 'byok:p:gpt-5.6-sol-high', legacyFamilyLabel: 'GPT-5.6 Sol High Thinking', familyLabel: 'GPT-5.6 Sol High Thinking', effort: null };
+  const legacyKey = 'sol|5.6|high thinking';
+  const prefs = { order: [], favorites: [], hidden: [], aliases: {} };
+  const legacy = { favorites: [legacyKey], aliases: { [legacyKey]: 'Sol High' } };
+  assert.equal(picker.migrateLegacyKeys(prefs, legacy, { leads: [baseDefault, baseHigh], sidekicks: [preset] }), true);
+  assert.deepEqual(prefs.favorites, ['sol|5.6|high'], 'the separate preset receives the favorite');
+  assert.equal(prefs.aliases['sol|5.6|high'], 'Sol High');
+  assert.equal(prefs.favorites.includes('sol|5.6|'), false,
+    'the suffixed effort label does not leak the favorite onto the base model');
+  assert.deepEqual(legacy, { favorites: [], aliases: {} }, 'migrated legacy entries are consumed');
+});
+
+test('migrateLegacyKeys fans one shared legacy key out to every matching family', () => {
+  const candidateA = { ref: { kind: 'byok', uid: 'dmp-p-deepseek-chat-0' }, label: 'P · DeepSeek V3.2',
+    familyKey: 'byok:p:deepseek-chat', legacyFamilyLabel: 'DeepSeek V3.2', familyLabel: 'DeepSeek V3.2' };
+  const candidateB = { ref: { kind: 'byok', uid: 'dmp-p-deepseek-exp-0' }, label: 'P · DeepSeek V3.2',
+    familyKey: 'byok:p:deepseek-v3.2-exp', legacyFamilyLabel: 'DeepSeek V3.2', familyLabel: 'DeepSeek V3.2' };
+  const keyA = picker.cardKey(picker.cardName('deepseek-chat'));
+  const keyB = picker.cardKey(picker.cardName('deepseek-v3.2-exp'));
+  assert.notEqual(keyA, keyB);
+  const legacyKey = 'deepseek|3.2|';
+  const prefs = { order: [], favorites: [], hidden: [], aliases: { [keyB]: 'Existing Wins' } };
+  const legacy = { favorites: [legacyKey], aliases: { [legacyKey]: 'Legacy Alias' } };
+  assert.equal(picker.migrateLegacyKeys(prefs, legacy, { leads: [candidateA], sidekicks: [candidateB] }), true);
+  assert.deepEqual(prefs.favorites, [keyA, keyB], 'both display-name twins receive the favorite');
+  assert.equal(prefs.aliases[keyA], 'Legacy Alias');
+  assert.equal(prefs.aliases[keyB], 'Existing Wins', 'an existing alias on one target wins only there');
+  assert.deepEqual(legacy, { favorites: [], aliases: {} }, 'the shared legacy entry is consumed once');
+});
+
+test('migrateLegacyKeys preserves candidate-order priority when legacy labels overlap', () => {
+  const alphaKey = picker.cardKey(picker.cardName('Alpha'));
+  const betaKey = picker.cardKey(picker.cardName('Beta'));
+  const keyX = picker.cardKey(picker.cardName('model-x'));
+  const keyY = picker.cardKey(picker.cardName('model-y'));
+  const candidateA = { ref: { kind: 'byok', uid: 'dmp-pa-model-x-0' }, label: 'PA · Alpha',
+    familyKey: 'byok:pa:model-x', legacyFamilyLabel: 'Alpha' };
+  const candidateB = { ref: { kind: 'byok', uid: 'dmp-pb-model-y-0' }, label: 'PB · Beta',
+    familyKey: 'byok:pb:model-y', legacyFamilyLabel: 'Beta' };
+  const candidateC = { ref: { kind: 'byok', uid: 'dmp-pc-model-y-0' }, label: 'PC · Alpha',
+    familyKey: 'byok:pc:model-y', legacyFamilyLabel: 'Alpha' };
+  const prefs = { order: [], favorites: [], hidden: [], aliases: {} };
+  const legacy = { favorites: [], aliases: { [alphaKey]: 'a', [betaKey]: 'b' } };
+  assert.equal(picker.migrateLegacyKeys(prefs, legacy, { leads: [candidateA, candidateB, candidateC], sidekicks: [] }), true);
+  assert.equal(prefs.aliases[keyX], 'a');
+  assert.equal(prefs.aliases[keyY], 'b', 'the earlier Beta candidate wins model-y before Alpha is fanned out');
+  assert.deepEqual(legacy, { favorites: [], aliases: {} }, 'both overlapping legacy entries are consumed');
+});
+
+test('migrateLegacyKeys keeps absent models until they reappear and never resurrects user edits', () => {
+  const candidate = { ref: { kind: 'byok', uid: 'dmp-p-deepseek-chat-0' }, label: 'P · DeepSeek V3.2',
+    providerName: 'P', familyKey: 'byok:p:deepseek-chat', legacyFamilyLabel: 'DeepSeek V3.2', familyLabel: 'DeepSeek V3.2' };
+  const candidates = { leads: [candidate], sidekicks: [] };
+  const newKey = picker.cardKey(picker.cardName('deepseek-chat'));
+  const legacyKey = 'deepseek|3.2|';
+  const prefs = { order: [], favorites: [], hidden: [], aliases: {} };
+  const legacy = { favorites: [legacyKey], aliases: { [legacyKey]: '深度求索' } };
+  assert.equal(picker.migrateLegacyKeys(prefs, legacy, { leads: [], sidekicks: [] }), false,
+    'a disabled/absent model is left in the persistent legacy store');
+  assert.deepEqual(legacy.favorites, [legacyKey]);
+  assert.equal(legacy.aliases[legacyKey], '深度求索');
+  assert.equal(picker.migrateLegacyKeys(prefs, legacy, candidates), true);
+  assert.deepEqual(prefs.favorites, [newKey]);
+  assert.equal(prefs.aliases[newKey], '深度求索');
+  assert.deepEqual(legacy, { favorites: [], aliases: {} });
+
+  prefs.favorites = prefs.favorites.filter(key => key !== newKey);
+  assert.equal(picker.migrateLegacyKeys(prefs, legacy, candidates), false,
+    'a consumed favorite is not re-added after the user un-favorites it');
+  assert.deepEqual(prefs.favorites, []);
+
+  const aliased = { order: [], favorites: [], hidden: [], aliases: { [newKey]: 'New Wins' } };
+  const aliasLegacy = { favorites: [], aliases: { [legacyKey]: 'Legacy Loses' } };
+  assert.equal(picker.migrateLegacyKeys(aliased, aliasLegacy, candidates), true,
+    'consuming the legacy alias changes the store even though the new alias wins');
+  assert.equal(aliased.aliases[newKey], 'New Wins', 'an existing alias on the new key wins');
+  assert.deepEqual(aliasLegacy.aliases, {}, 'the legacy alias is still consumed');
+
+  const same = { order: [], favorites: [], hidden: [], aliases: {} };
+  const sameLegacy = { favorites: [legacyKey], aliases: { [legacyKey]: '深度求索' } };
+  const sameCandidate = { ...candidate, familyKey: 'byok:p:deepseek-v3.2' };
+  assert.equal(picker.migrateLegacyKeys(same, sameLegacy, { leads: [sameCandidate], sidekicks: [] }), false,
+    'nothing changes when the legacy and modelId keys are equal');
+  assert.deepEqual(same, { order: [], favorites: [], hidden: [], aliases: {} });
+  assert.deepEqual(sameLegacy, { favorites: [legacyKey], aliases: { [legacyKey]: '深度求索' } },
+    'an equal-key entry is already covered by the shared prefs and is not consumed');
+});
+
 test('fusion cards expose a canonical prefKey shared with single mode', () => {
   const candidates = [
     { ref: { kind: 'native', uid: 'opus-low' }, label: 'Claude Opus 5.5', providerName: 'Devin',
@@ -495,8 +663,7 @@ test('fusion cards expose a canonical prefKey shared with single mode', () => {
   const fusion = picker.groupFusion(candidates, new Map());
   assert.equal(fusion.length, 1);
   assert.equal(fusion[0].prefKey, 'opus|5.5|', 'prefKey = single-mode cardKey');
-  assert.notEqual(fusion[0].prefKey, fusion[0].cardKey, 'internal cardKey stays separate');
-  // The same model in single mode produces the identical key.
+  assert.equal(fusion[0].cardKey, fusion[0].prefKey, 'cardKey is the same canonical key');
   const single = picker.groupCards([
     { modelUid: 'opus-high', label: 'Claude Opus 5.5 High', familyUid: 'fam-opus',
       familyLabel: 'Claude Opus 5.5', familyMetadata: { Effort: { order: 3, name: 'High' } } },
@@ -512,12 +679,16 @@ test('hidden prefs only hide Devin families: a same-named BYOK model keeps the c
   assert.equal(picker.hidesCard(native, hidden), true);
   assert.equal(picker.hidesCard(mixed, hidden), false);
   assert.equal(picker.hidesCard(byokOnly, hidden), false);
-  // Fusion cards are per provider: only the native one hides.
-  assert.equal(picker.hidesCard({ prefKey: 'kimi|3.1|pro', byok: false }, hidden), true);
-  assert.equal(picker.hidesCard({ prefKey: 'kimi|3.1|pro', byok: true }, hidden), false);
-  const arranged = picker.arrangeCards([{ ...native, cardKey: 'n:kimi' }, { prefKey: 'kimi|3.1|pro', byok: true, cardKey: 'b:kimi' }],
-    { order: [], favorites: [], hidden: ['kimi|3.1|pro'], aliases: {} }, false);
-  assert.deepEqual(arranged.map(card => card.cardKey), ['b:kimi']);
+  assert.equal(picker.hidesCard({ prefKey: 'kimi|3.1|pro', families: [{ byok: false }] }, hidden), true,
+    'a native-only fusion family hides');
+  assert.equal(picker.hidesCard({ prefKey: 'kimi|3.1|pro', families: [{ byok: true }] }, hidden), false,
+    'a BYOK fusion family stays visible');
+  const arranged = picker.arrangeCards([
+    { ...native, cardKey: 'kimi|3.1|pro' },
+    { prefKey: 'kimi|3.1|pro', families: [{ byok: true }], cardKey: 'kimi|3.1|pro' },
+  ], { order: [], favorites: [], hidden: ['kimi|3.1|pro'], aliases: {} }, false);
+  assert.equal(arranged.length, 1);
+  assert.equal(arranged[0].families[0].byok, true);
 });
 
 test('single-mode families know they are BYOK from the uid even before /picker/state loads', () => {
@@ -605,12 +776,12 @@ test('groupFusion variants keep native models via the nativeIndex; BYOK stays is
       effort: null, familyKey: 'byok:p:m' },
     { ref: { kind: 'native', uid: 'nat-1' }, label: 'N One', providerName: 'Devin', effort: null, familyKey: 'fam-n' },
   ], new Map([['nat-1', nativeModel]]));
-  const nativeCard = cards.find(card => !card.byok);
-  const byokCard = cards.find(card => card.byok);
-  assert.equal(nativeCard.variants[0].native, true);
-  assert.equal(nativeCard.variants[0].model, nativeModel, 'same ref from the nativeIndex');
-  assert.equal(byokCard.variants[0].native, false);
-  assert.equal(byokCard.variants[0].model, undefined);
+  const nativeFamily = cards.flatMap(card => card.families).find(family => !family.byok);
+  const byokFamily = cards.flatMap(card => card.families).find(family => family.byok);
+  assert.equal(nativeFamily.variants[0].native, true);
+  assert.equal(nativeFamily.variants[0].model, nativeModel, 'same ref from the nativeIndex');
+  assert.equal(byokFamily.variants[0].native, false);
+  assert.equal(byokFamily.variants[0].model, undefined);
 });
 
 test('selectedVariant prefers live, then the card state match, then the default', () => {
@@ -733,7 +904,8 @@ test('groupFusion assigns accurate vendor keys instead of hardcoding windsurf/ot
     { ref: { kind: 'byok', uid: 'dmp-p-glm-1' }, label: 'Relay · GLM-5.3 High', providerName: 'Relay', effort: 'High', familyLabel: 'GLM-5.3', familyKey: 'byok:p:glm-5-3' },
     { ref: { kind: 'native', uid: 'swe-2-high' }, label: 'SWE-2 High', providerName: 'Devin', familyLabel: 'SWE-2', familyKey: 'swe-2' },
   ]);
-  const byName = Object.fromEntries(cards.map(c => [c.familyLabel, c.vendor]));
+  const byName = {};
+  for (const family of cards.flatMap(card => card.families)) byName[family.familyLabel] = family.vendor;
   assert.equal(byName['Claude Opus 5.5'], 'anthropic');
   assert.equal(byName['GPT-5.6 Sol'], 'openai');
   assert.equal(byName['Gemini 3.8 Flash'], 'google');
@@ -1058,6 +1230,22 @@ test('DOM regression: trigger label clears data-devin-zh-skip on single model an
   fiber.hostProps.onModelSelect({ modelUid: pairA });
   body.appendChild(fiber.button);
   vm.runInNewContext(fs.readFileSync(path.resolve(__dirname, '../media/picker.js'), 'utf8'), sandbox);
+  const fixtureModels = sandbox.DMP_FIXTURE.visibleModelConfigs;
+  const fixtureState = sandbox.DMP_FIXTURE.state;
+  const fixtureNativeIndex = new Map(fixtureModels.map(model => [model.modelUid, model]));
+  const prefilledOrder = [...new Set([
+    ...picker.groupCards(fixtureModels, fixtureState).map(card => card.prefKey),
+    ...picker.groupFusion(fixtureState.fusionCandidates?.leads || [], fixtureNativeIndex).map(card => card.prefKey),
+    ...picker.groupFusion(fixtureState.fusionCandidates?.sidekicks || [], fixtureNativeIndex).map(card => card.prefKey),
+  ])];
+  sandbox.localStorage.setItem(picker.LS_KEY, JSON.stringify({
+    prefs: { order: prefilledOrder, favorites: [], hidden: [], aliases: {} },
+    fusionPrefs: { lead: { favorites: ['legacy||absent'], aliases: { 'legacy||absent': 'Legacy Absent' } },
+      sidekick: { favorites: [], aliases: {} } },
+  }));
+  const rawSetItem = sandbox.localStorage.setItem;
+  let storageWrites = 0;
+  sandbox.localStorage.setItem = (key, value) => { storageWrites++; rawSetItem(key, value); };
 
   assert.equal(fiber.button.querySelector('[data-label]').textContent, 'Claude Opus 5.5 High + SWE-2 High');
   assert.equal(fiber.button.hasAttribute('data-devin-zh-skip'), true);
@@ -1066,6 +1254,11 @@ test('DOM regression: trigger label clears data-devin-zh-skip on single model an
   await flush();
   const panel = body.querySelector('.dmp-panel');
   assert.ok(panel, 'fixture panel opened');
+  const conversionWrites = storageWrites;
+  const convertedStorage = JSON.parse(sandbox.localStorage.getItem(picker.LS_KEY));
+  assert.equal(conversionWrites, 1, 'the first fusionPrefs conversion is the only initial storage write');
+  assert.equal(convertedStorage.fusionPrefs, undefined, 'the conversion write consumes fusionPrefs');
+  assert.deepEqual(convertedStorage.fusionLegacy, { favorites: ['legacy||absent'], aliases: { 'legacy||absent': 'Legacy Absent' } });
   [...panel.querySelectorAll('.dmp-seg button')].find(b => b.textContent === '单模型').click();
   panel.querySelectorAll('.dmp-card').find(c =>
     c.querySelector('.dmp-name')?.textContent === 'SWE' && c.querySelector('.dmp-ver')?.textContent === '2' && !c.querySelector('.dmp-var')).click();
@@ -1074,50 +1267,111 @@ test('DOM regression: trigger label clears data-devin-zh-skip on single model an
   assert.equal(fiber.button.hasAttribute('data-devin-zh-skip'), false,
     'switching back to a single model must clear data-devin-zh-skip');
 
+  // Repeated migration passes with nothing left to migrate must not rewrite storage.
+  [...panel.querySelectorAll('.dmp-seg button')].find(b => b.textContent === '供应商').click();
+  await flush();
+  const magpieItem = panel.querySelectorAll('.dmp-pitem').find(item =>
+    item.querySelector('.pname')?.textContent === 'Magpie');
+  assert.ok(magpieItem, 'Magpie provider is listed');
+  magpieItem.click();
+  await flush();
+  assert.ok(panel.querySelector('.dmp-pdetail select'), 'provider detail rendered');
+  const rawFetch = sandbox.fetch;
+  let statePolls = 0;
+  storageWrites = 0;
+  sandbox.fetch = async (url, options) => {
+    if (String(url).endsWith('/picker/state')) statePolls++;
+    return rawFetch(url, options);
+  };
+  for (let i = 0; i < 2; i++) {
+    const format = panel.querySelector('.dmp-pdetail select');
+    assert.ok(format, 'provider format selector remains rendered');
+    format.dispatchEvent({ type: 'change' });
+    await flush();
+  }
+  assert.ok(statePolls >= 2, 'both catalog edits drove migration polling passes');
+  assert.equal(storageWrites, 0, 'unchanged legacy migration does not write localStorage');
+
   // 2) Open panel in Fusion mode with real-data snapshot + fixture to inspect blocked lead card and official/unofficial sidekick cards.
   const { sandbox: sandboxReal, body: bodyReal, winListeners: realWinListeners } = createDomSandbox();
   vm.runInNewContext(fs.readFileSync(path.resolve(__dirname, '../dev/real-data.js'), 'utf8'), sandboxReal);
+  const override = sandboxReal.DMP_STATE_OVERRIDE;
+  override.fusionCandidates.sidekicks = override.fusionCandidates.sidekicks
+    .filter(item => item.ref.uid !== 'claude-opus-5-5-medium');
+  override.fusionCandidates.sidekicks.unshift({ ref: { kind: 'native', uid: 'claude-opus-5-5-low' },
+    label: 'Claude Opus 5.5 Low', providerName: 'Devin', effort: 'Low', effortOrder: 0,
+    familyLabel: 'Claude Opus 5.5', familyKey: 'claude-opus-5-5', officialLeads: [] });
+  override.fusionCandidates.leads.push({ ref: { kind: 'byok', uid: 'dmp-magpie-legacy-new-id-0' },
+    label: 'Magpie · Legacy Display Name', providerName: 'Magpie', effort: null,
+    familyKey: 'byok:magpie:legacy-new-id', legacyFamilyLabel: 'Legacy Display Name' });
   vm.runInNewContext(fs.readFileSync(path.resolve(__dirname, '../dev/fixture.js'), 'utf8'), sandboxReal);
   const fiberReal = sandboxReal.DMP_FIBER({ visibleModelConfigs: sandboxReal.DMP_FIXTURE.visibleModelConfigs });
   fiberReal.hostProps.onModelSelect({ modelUid: 'claude-opus-5-5-medium' });
   bodyReal.appendChild(fiberReal.button);
   vm.runInNewContext(fs.readFileSync(path.resolve(__dirname, '../media/picker.js'), 'utf8'), sandboxReal);
+  sandboxReal.localStorage.setItem(picker.LS_KEY, JSON.stringify({
+    prefs: { order: [], favorites: [], hidden: [], aliases: {} },
+    fusionPrefs: { lead: { favorites: ['legacy||display name', 'legacy||absent'],
+      aliases: { 'legacy||display name': 'Legacy Display', 'legacy||absent': 'Legacy Absent' } },
+      sidekick: { favorites: [], aliases: { 'legacy||display name': 'Sidekick Loses' } } },
+  }));
 
   clickTrigger(realWinListeners, fiberReal.button);
   await flush();
   const realPanel = bodyReal.querySelector('.dmp-panel');
   assert.ok(realPanel, 'real-data panel opened');
+  const storedAfterOpen = JSON.parse(sandboxReal.localStorage.getItem(picker.LS_KEY));
+  assert.equal(storedAfterOpen.fusionPrefs, undefined, 'legacy fusionPrefs are consumed on the first save');
+  assert.deepEqual(storedAfterOpen.fusionLegacy, { favorites: ['legacy||absent'], aliases: { 'legacy||absent': 'Legacy Absent' } },
+    'entries for absent BYOK candidates persist in fusionLegacy');
+  assert.ok(storedAfterOpen.prefs.favorites.includes('legacy||new id'),
+    'the reappearing candidate migrates its favorite onto the modelId key');
+  assert.equal(storedAfterOpen.prefs.aliases['legacy||new id'], 'Legacy Display');
   [...realPanel.querySelectorAll('.dmp-seg button')].find(b => b.textContent === 'Fusion').click();
   await flush();
 
   realPanel.querySelectorAll('.dmp-slot')[0].click();
-  const realLeadOpus = realPanel.querySelectorAll('.dmp-card').find(c =>
-    c.querySelector('.dmp-name')?.textContent === 'Opus' && c.querySelector('.dmp-prov')?.textContent === 'Devin');
-  assert.ok(realLeadOpus, 'native Opus card found in lead slot');
+  const leadOpusCards = realPanel.querySelectorAll('.dmp-card').filter(c =>
+    c.querySelector('.dmp-name')?.textContent === 'Opus');
+  assert.equal(leadOpusCards.length, 1, 'fusion has exactly one unified Opus card');
+  const realLeadOpus = leadOpusCards[0];
+  assert.ok(realLeadOpus.querySelector('.dmp-prov')?.textContent.startsWith('Devin'),
+    'the unified Opus card starts on the Devin family');
   [...realLeadOpus.querySelectorAll('.dmp-eff button')].find(b => b.textContent === 'M').click();
 
   realPanel.querySelectorAll('.dmp-slot')[1].click();
   const realSideCards = realPanel.querySelectorAll('.dmp-card');
-  const blockedOpus = realSideCards.find(c =>
-    c.querySelector('.dmp-name')?.textContent === 'Opus' && c.querySelector('.dmp-prov')?.textContent === 'Devin');
-  assert.ok(blockedOpus && blockedOpus.classList.contains('dmp-off'), 'lead-occupied card is blocked in sidekick slot');
-  assert.equal(blockedOpus.querySelector('.dmp-role')?.textContent, '主模型');
-  assert.equal(blockedOpus.querySelector('.dmp-pair'), null, 'blocked card must NOT show 官方/非官方 badge');
+  const sideOpusCards = realSideCards.filter(c => c.querySelector('.dmp-name')?.textContent === 'Opus');
+  assert.equal(sideOpusCards.length, 1, 'sidekick grid also has exactly one unified Opus card');
+  const heldOpus = sideOpusCards[0];
+  assert.ok(heldOpus.classList.contains('dmp-held'), 'lead-occupied card is marked held, not unavailable');
+  assert.ok(!heldOpus.classList.contains('dmp-off'), 'occupancy no longer uses dmp-off');
+  assert.ok(heldOpus.classList.contains('dmp-sel'), 'the held lead card keeps the selected role border');
+  assert.ok(!heldOpus.classList.contains('dmp-sel-sk'), 'the lead role is not teal');
+  assert.equal(heldOpus.querySelector('.dmp-role')?.textContent, '主模型');
+  assert.equal(heldOpus.querySelector('.dmp-pair'), null, 'held card must NOT show 官方/非官方 badge');
+  const sideSlotTextBefore = realPanel.querySelectorAll('.dmp-slot')[1].textContent;
+  heldOpus.click();
+  assert.equal(realPanel.querySelectorAll('.dmp-slot')[1].textContent, sideSlotTextBefore,
+    'clicking a held card does not fill or change the slots');
 
   const sweCard = realSideCards.find(c =>
     c.querySelector('.dmp-name')?.textContent === 'SWE' && c.querySelector('.dmp-ver')?.textContent === '2' && !c.querySelector('.dmp-var'));
   assert.ok(sweCard, 'SWE-2 sidekick card exists');
+  assert.equal(realPanel.querySelector('.dmp-card .dmp-pair-warn'), null,
+    'unofficial noise is not rendered on individual cards');
   const pairBadge = sweCard.querySelector('.dmp-pair');
-  assert.ok(pairBadge, 'unblocked sidekick card renders pairing badge');
+  assert.ok(pairBadge, 'official sidekick card renders its green pairing badge');
   assert.equal(pairBadge.textContent, '官方');
   assert.ok(pairBadge.classList.contains('dmp-pair-ok'));
 
   const maxBtn = [...sweCard.querySelectorAll('.dmp-eff button')].find(b => b.textContent === 'Max');
   assert.ok(maxBtn, 'Max effort cell exists on SWE-2 card');
   maxBtn.click();
-  const warn = realPanel.querySelector('.dmp-foot .dmp-warn');
-  assert.ok(warn, 'unofficial pair shows footer warning');
-  assert.ok(warn.textContent.includes('主模型') && !warn.textContent.includes('lead'));
+  const warn = realPanel.querySelector('.dmp-slot .dmp-pair.dmp-pair-warn');
+  assert.ok(warn, 'unofficial pair shows a warning tag inside the sidekick slot');
+  assert.equal(warn.textContent, '非官方');
+  assert.equal(realPanel.querySelector('.dmp-foot .dmp-warn'), null, 'footer warning is gone');
 
   // 3) Apply Official Pair -> switch to single model and confirm data-devin-zh-skip clears on trigger.
   const sweAfter = realPanel.querySelectorAll('.dmp-card').find(c =>
@@ -1125,8 +1379,13 @@ test('DOM regression: trigger label clears data-devin-zh-skip on single model an
   const highBtn = [...sweAfter.querySelectorAll('.dmp-eff button')].find(b => b.textContent === 'H');
   assert.ok(highBtn, 'High effort cell exists on SWE-2 card');
   highBtn.click();
-  const applyBtn = realPanel.querySelector('.dmp-apply');
-  assert.ok(applyBtn && !applyBtn.disabled, 'apply button enabled for official pair');
+  const sweHeld = realPanel.querySelectorAll('.dmp-card').find(c =>
+    c.querySelector('.dmp-name')?.textContent === 'SWE' && c.querySelector('.dmp-ver')?.textContent === '2' && !c.querySelector('.dmp-var'));
+  assert.ok(sweHeld.classList.contains('dmp-sel-sk'), 'the sidekick-held card uses the teal role');
+  assert.ok(sweHeld.classList.contains('dmp-sel'), 'the sidekick-held card keeps the selected border');
+  assert.equal(sweHeld.querySelector('.dmp-role')?.textContent, '辅助模型');
+  const applyBtn = realPanel.querySelector('.dmp-slots .dmp-apply');
+  assert.ok(applyBtn && !applyBtn.disabled, 'apply button lives in the slot bar and is enabled for official pair');
   applyBtn.click();
   await flush();
   assert.equal(fiberReal.button.querySelector('[data-label]').textContent, 'Claude Opus 5.5 Medium + SWE-2 High');
