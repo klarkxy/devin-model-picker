@@ -651,8 +651,9 @@ function slotCardKey(ref, cards, fallbackCards) {
 // the canonical modelId card keys. Only the first candidate for a familyKey
 // represents the old card key; later effort variants may carry colliding
 // suffixed labels. Distinct families can share one display label, so each
-// legacy key fans out to every matching modelId key. Consumed legacy entries
-// are removed so user edits are never resurrected on a later migration pass.
+// legacy key fans out to every matching modelId key; candidate order decides
+// which legacy label wins when several labels target the same card. Consumed
+// legacy entries are removed so user edits are never resurrected on a later pass.
 // Mutates prefs and legacy; returns whether either changed.
 function migrateLegacyKeys(prefs, legacy, candidates) {
   let changed = false;
@@ -661,38 +662,37 @@ function migrateLegacyKeys(prefs, legacy, candidates) {
     if (candidate?.ref?.kind !== 'byok' || !candidate.familyKey || firstByFamily.has(candidate.familyKey)) continue;
     firstByFamily.set(candidate.familyKey, candidate);
   }
-  const keyMap = new Map();
+  const consumed = new Set();
   for (const candidate of firstByFamily.values()) {
     const modelId = String(candidate.familyKey).split(':').slice(2).join(':');
     if (!modelId) continue;
     const newKey = cardKey(cardName(modelId));
     const legacyKey = cardKey(cardName(candidate.legacyFamilyLabel || candidate.familyLabel || candidate.label));
     if (!newKey || !legacyKey || newKey === legacyKey) continue;
-    if (!keyMap.has(legacyKey)) keyMap.set(legacyKey, new Set());
-    keyMap.get(legacyKey).add(newKey);
-  }
-  for (const [legacyKey, newKeys] of keyMap) {
     const hasFavorite = (legacy?.favorites || []).includes(legacyKey);
     const alias = legacy?.aliases?.[legacyKey];
     const hasAlias = alias !== undefined;
     if (!hasFavorite && !hasAlias) continue;
-    if (hasFavorite) {
-      for (const newKey of newKeys) {
-        if (prefs.favorites.includes(newKey)) continue;
-        prefs.favorites.push(newKey);
-        changed = true;
-      }
-      legacy.favorites = legacy.favorites.filter(key => key !== legacyKey);
+    if (hasFavorite && !prefs.favorites.includes(newKey)) {
+      prefs.favorites.push(newKey);
       changed = true;
     }
-    if (hasAlias) {
-      for (const newKey of newKeys) {
-        if (prefs.aliases[newKey] !== undefined) continue;
-        prefs.aliases[newKey] = alias;
+    if (hasAlias && prefs.aliases[newKey] === undefined) {
+      prefs.aliases[newKey] = alias;
+      changed = true;
+    }
+    consumed.add(legacyKey);
+  }
+  if (legacy) {
+    for (const legacyKey of consumed) {
+      if ((legacy.favorites || []).includes(legacyKey)) {
+        legacy.favorites = legacy.favorites.filter(key => key !== legacyKey);
         changed = true;
       }
-      delete legacy.aliases[legacyKey];
-      changed = true;
+      if (legacy.aliases && legacy.aliases[legacyKey] !== undefined) {
+        delete legacy.aliases[legacyKey];
+        changed = true;
+      }
     }
   }
   return changed;

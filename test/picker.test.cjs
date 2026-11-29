@@ -595,6 +595,25 @@ test('migrateLegacyKeys fans one shared legacy key out to every matching family'
   assert.deepEqual(legacy, { favorites: [], aliases: {} }, 'the shared legacy entry is consumed once');
 });
 
+test('migrateLegacyKeys preserves candidate-order priority when legacy labels overlap', () => {
+  const alphaKey = picker.cardKey(picker.cardName('Alpha'));
+  const betaKey = picker.cardKey(picker.cardName('Beta'));
+  const keyX = picker.cardKey(picker.cardName('model-x'));
+  const keyY = picker.cardKey(picker.cardName('model-y'));
+  const candidateA = { ref: { kind: 'byok', uid: 'dmp-pa-model-x-0' }, label: 'PA · Alpha',
+    familyKey: 'byok:pa:model-x', legacyFamilyLabel: 'Alpha' };
+  const candidateB = { ref: { kind: 'byok', uid: 'dmp-pb-model-y-0' }, label: 'PB · Beta',
+    familyKey: 'byok:pb:model-y', legacyFamilyLabel: 'Beta' };
+  const candidateC = { ref: { kind: 'byok', uid: 'dmp-pc-model-y-0' }, label: 'PC · Alpha',
+    familyKey: 'byok:pc:model-y', legacyFamilyLabel: 'Alpha' };
+  const prefs = { order: [], favorites: [], hidden: [], aliases: {} };
+  const legacy = { favorites: [], aliases: { [alphaKey]: 'a', [betaKey]: 'b' } };
+  assert.equal(picker.migrateLegacyKeys(prefs, legacy, { leads: [candidateA, candidateB, candidateC], sidekicks: [] }), true);
+  assert.equal(prefs.aliases[keyX], 'a');
+  assert.equal(prefs.aliases[keyY], 'b', 'the earlier Beta candidate wins model-y before Alpha is fanned out');
+  assert.deepEqual(legacy, { favorites: [], aliases: {} }, 'both overlapping legacy entries are consumed');
+});
+
 test('migrateLegacyKeys keeps absent models until they reappear and never resurrects user edits', () => {
   const candidate = { ref: { kind: 'byok', uid: 'dmp-p-deepseek-chat-0' }, label: 'P · DeepSeek V3.2',
     providerName: 'P', familyKey: 'byok:p:deepseek-chat', legacyFamilyLabel: 'DeepSeek V3.2', familyLabel: 'DeepSeek V3.2' };
@@ -1211,11 +1230,22 @@ test('DOM regression: trigger label clears data-devin-zh-skip on single model an
   fiber.hostProps.onModelSelect({ modelUid: pairA });
   body.appendChild(fiber.button);
   vm.runInNewContext(fs.readFileSync(path.resolve(__dirname, '../media/picker.js'), 'utf8'), sandbox);
+  const fixtureModels = sandbox.DMP_FIXTURE.visibleModelConfigs;
+  const fixtureState = sandbox.DMP_FIXTURE.state;
+  const fixtureNativeIndex = new Map(fixtureModels.map(model => [model.modelUid, model]));
+  const prefilledOrder = [...new Set([
+    ...picker.groupCards(fixtureModels, fixtureState).map(card => card.prefKey),
+    ...picker.groupFusion(fixtureState.fusionCandidates?.leads || [], fixtureNativeIndex).map(card => card.prefKey),
+    ...picker.groupFusion(fixtureState.fusionCandidates?.sidekicks || [], fixtureNativeIndex).map(card => card.prefKey),
+  ])];
   sandbox.localStorage.setItem(picker.LS_KEY, JSON.stringify({
-    prefs: { order: [], favorites: [], hidden: [], aliases: {} },
+    prefs: { order: prefilledOrder, favorites: [], hidden: [], aliases: {} },
     fusionPrefs: { lead: { favorites: ['legacy||absent'], aliases: { 'legacy||absent': 'Legacy Absent' } },
       sidekick: { favorites: [], aliases: {} } },
   }));
+  const rawSetItem = sandbox.localStorage.setItem;
+  let storageWrites = 0;
+  sandbox.localStorage.setItem = (key, value) => { storageWrites++; rawSetItem(key, value); };
 
   assert.equal(fiber.button.querySelector('[data-label]').textContent, 'Claude Opus 5.5 High + SWE-2 High');
   assert.equal(fiber.button.hasAttribute('data-devin-zh-skip'), true);
@@ -1224,6 +1254,11 @@ test('DOM regression: trigger label clears data-devin-zh-skip on single model an
   await flush();
   const panel = body.querySelector('.dmp-panel');
   assert.ok(panel, 'fixture panel opened');
+  const conversionWrites = storageWrites;
+  const convertedStorage = JSON.parse(sandbox.localStorage.getItem(picker.LS_KEY));
+  assert.equal(conversionWrites, 1, 'the first fusionPrefs conversion is the only initial storage write');
+  assert.equal(convertedStorage.fusionPrefs, undefined, 'the conversion write consumes fusionPrefs');
+  assert.deepEqual(convertedStorage.fusionLegacy, { favorites: ['legacy||absent'], aliases: { 'legacy||absent': 'Legacy Absent' } });
   [...panel.querySelectorAll('.dmp-seg button')].find(b => b.textContent === '单模型').click();
   panel.querySelectorAll('.dmp-card').find(c =>
     c.querySelector('.dmp-name')?.textContent === 'SWE' && c.querySelector('.dmp-ver')?.textContent === '2' && !c.querySelector('.dmp-var')).click();
@@ -1241,11 +1276,9 @@ test('DOM regression: trigger label clears data-devin-zh-skip on single model an
   magpieItem.click();
   await flush();
   assert.ok(panel.querySelector('.dmp-pdetail select'), 'provider detail rendered');
-  const rawSetItem = sandbox.localStorage.setItem;
   const rawFetch = sandbox.fetch;
-  let storageWrites = 0;
   let statePolls = 0;
-  sandbox.localStorage.setItem = (key, value) => { storageWrites++; rawSetItem(key, value); };
+  storageWrites = 0;
   sandbox.fetch = async (url, options) => {
     if (String(url).endsWith('/picker/state')) statePolls++;
     return rawFetch(url, options);
