@@ -35,13 +35,13 @@ function defaultIsAlive(pid) {
   try { process.kill(pid, 0); return true; } catch (error) { return error.code === 'EPERM'; }
 }
 function validOwnerPid(value) {
-  return Number.isSafeInteger(value) && value > 0 ? value : undefined;
+  return Number.isSafeInteger(value) && value > 0 && value <= 0x7fffffff ? value : undefined;
 }
 function ownerHeaderPid(value) {
   if (typeof value !== 'string' || !/^\d+$/.test(value)) return undefined;
   return validOwnerPid(Number(value));
 }
-async function startBackend({ root, port = PORT, log = () => {}, owners, isAlive = defaultIsAlive, ownerCheckMs = 1000 }) {
+async function startBackend({ root, port = PORT, log = () => {}, owners, isAlive = defaultIsAlive, now = Date.now, ownerCheckMs = 1000, ownerLeaseMs = 60000, legacyLeaseMs = 12000, forceCloseMs = 5000 }) {
   const identity = runtimeIdentity(root);
   const instanceId = crypto.randomUUID();
   const controlToken = crypto.randomBytes(32).toString('hex');
@@ -53,11 +53,17 @@ async function startBackend({ root, port = PORT, log = () => {}, owners, isAlive
   const configFile = path.join(root, 'config.json');
   const config = () => readConfig(configFile);
   const observedNatives = new Map();
-  const ownerPids = Array.isArray(owners) ? new Set() : null;
+  const ownerPids = Array.isArray(owners) ? new Map() : null;
   if (ownerPids) for (const owner of owners) {
     const pid = validOwnerPid(owner);
-    if (pid !== undefined) ownerPids.add(pid);
+    if (pid !== undefined) ownerPids.set(pid, now());
   }
+  let legacyUntil = now() + legacyLeaseMs;
+  const registerOwner = value => {
+    const pid = ownerHeaderPid(value);
+    if (ownerPids && pid !== undefined) ownerPids.set(pid, now());
+    return pid;
+  };
   let ownerWatch;
   const onNativeModels = entries => {
     if (!Array.isArray(entries)) return;
@@ -153,14 +159,22 @@ async function startBackend({ root, port = PORT, log = () => {}, owners, isAlive
       response.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' });
       response.end(JSON.stringify({ ...identity, pid: process.pid, instanceId, managementProtocol: MANAGEMENT_PROTOCOL, nativeModelsProtocol: 1, activeRequests, draining })); return;
     }
+    if (request.method === 'POST' && request.url === '/_runtime/owner') {
+      if (!authorized(request)) { response.writeHead(403); response.end(); return; }
+      if (draining) { response.writeHead(503); response.end(); return; }
+      const ownerPid = registerOwner(request.headers['x-dmp-owner']);
+      if (ownerPid === undefined) { response.writeHead(400); response.end(); return; }
+      response.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' });
+      response.end(JSON.stringify({ instanceId })); return;
+    }
     if (request.method === 'GET' && request.url === '/_runtime/native-models') {
       if (!authorized(request)) {
         response.writeHead(403); response.end(); return;
       }
-      if (ownerPids) {
-        const ownerPid = ownerHeaderPid(request.headers['x-dmp-owner']);
-        if (ownerPid !== undefined) ownerPids.add(ownerPid);
-      }
+      if (draining) { response.writeHead(503); response.end(); return; }
+      const ownerHeader = request.headers['x-dmp-owner'];
+      if (ownerHeader === undefined) legacyUntil = now() + legacyLeaseMs;
+      else registerOwner(ownerHeader);
       response.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' });
       response.end(JSON.stringify({ instanceId, models: [...observedNatives.values()] })); return;
     }
@@ -212,7 +226,7 @@ async function startBackend({ root, port = PORT, log = () => {}, owners, isAlive
     closing = new Promise(resolve => {
       let forceConnections;
       if (closeAllConnections) {
-        forceConnections = setTimeout(() => server.closeAllConnections?.(), 5000);
+        forceConnections = setTimeout(() => server.closeAllConnections?.(), forceCloseMs);
         forceConnections.unref?.();
       }
       server.close(() => {
@@ -228,8 +242,9 @@ async function startBackend({ root, port = PORT, log = () => {}, owners, isAlive
   }
   if (ownerPids) {
     ownerWatch = setInterval(() => {
-      for (const pid of ownerPids) if (!isAlive(pid)) ownerPids.delete(pid);
-      if (ownerPids.size === 0 && !closing) {
+      const at = now();
+      for (const [pid, lastSeen] of ownerPids) if (!isAlive(pid) || at - lastSeen > ownerLeaseMs) ownerPids.delete(pid);
+      if (ownerPids.size === 0 && at >= legacyUntil && !closing) {
         log('owners-exited');
         close({ closeAllConnections: true });
       }
@@ -249,9 +264,8 @@ if (require.main === module) {
       fs.appendFileSync(logFile, JSON.stringify({ time: new Date().toISOString(), event, ...data }) + '\n', { mode: 0o600 });
     } catch {}
   };
-  const ownerArgument = Number(process.argv[3]);
-  const ownerPid = Number.isSafeInteger(ownerArgument) && ownerArgument > 0 ? ownerArgument : process.ppid;
-  startBackend({ root, log, owners: [ownerPid] }).then(backend => {
+  const ownerPid = ownerHeaderPid(process.argv[3]) ?? (process.ppid > 1 ? process.ppid : undefined);
+  startBackend({ root, log, owners: ownerPid ? [ownerPid] : [] }).then(backend => {
     backend.stopped.then(() => process.exit(0));
     for (const name of ['SIGTERM', 'SIGINT']) process.on(name, () => backend.close().then(() => process.exit(0)));
   }).catch(error => { log('startup-error', { code: error.code === 'EADDRINUSE' ? 'port_in_use' : 'startup_failed' }); process.exit(error.code === 'EADDRINUSE' ? 0 : 1); });

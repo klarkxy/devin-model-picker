@@ -11,6 +11,7 @@ const { collect } = require('../src/runtime/bridge.cjs');
 const { buildCatalog, augmentCatalog } = require('../src/catalog.cjs');
 const wire = require('../src/protocol/wire.cjs');
 const http = require('node:http');
+const net = require('node:net');
 const API = '/exa.api_server_pb.ApiServerService/';
 
 test('same-version Anthropic adapter changes invalidate the runtime source identity', () => {
@@ -273,53 +274,147 @@ async function ownerBackendFixture(t, options = {}) {
     fs.rmSync(root, { recursive: true, force: true });
   });
   return { root, backend, logs, base: 'http://127.0.0.1:' + backend.port,
-    control: () => JSON.parse(fs.readFileSync(actualBackend.controlFile(root), 'utf8')) };
+    control: () => JSON.parse(fs.readFileSync(actualBackend.controlFile(root), 'utf8')),
+    shutdown: (token = JSON.parse(fs.readFileSync(actualBackend.controlFile(root), 'utf8')).token) =>
+      fetch('http://127.0.0.1:' + backend.port + '/_runtime/shutdown', { method: 'POST', headers: { authorization: 'Bearer ' + token } }) };
 }
 
-test('owner watchdog stops the backend after all owners exit', async t => {
-  const f = await ownerBackendFixture(t, { owners: [111], isAlive: () => false });
+test('owner watchdog stops only after startup legacy grace passes', async t => {
+  let at = 0;
+  const f = await ownerBackendFixture(t, { owners: [111], isAlive: () => false, now: () => at, ownerCheckMs: 5, legacyLeaseMs: 100 });
+  await new Promise(resolve => setTimeout(resolve, 30));
+  assert.equal((await fetch(f.base + '/health')).status, 200, 'startup grace keeps the backend up briefly');
+  at = 101;
   assert.equal(await stoppedWithin(f.backend), true);
   assert.ok(f.logs.some(entry => entry[0] === 'owners-exited'));
 });
 
-test('an authenticated native-model poll registers another living owner', async t => {
+test('owner leases expire unless refreshed by an authenticated native-model poll', async t => {
+  let at = 0;
   const alive = new Set([111, 222]);
-  const f = await ownerBackendFixture(t, { owners: [111], isAlive: pid => alive.has(pid) });
-  const response = await fetch(f.base + '/_runtime/native-models', { headers: {
-    authorization: 'Bearer ' + f.control().token, 'x-dmp-owner': '222',
+  const f = await ownerBackendFixture(t, { owners: [111], isAlive: pid => alive.has(pid), now: () => at, ownerCheckMs: 5, ownerLeaseMs: 50, legacyLeaseMs: 10 });
+  const poll = owner => fetch(f.base + '/_runtime/native-models', { headers: {
+    authorization: 'Bearer ' + f.control().token, ...(owner ? { 'x-dmp-owner': owner } : {}),
   } });
-  assert.equal(response.status, 200);
-  await response.text();
+  assert.equal((await poll('222')).status, 200);
   alive.delete(111);
-  await new Promise(resolve => setTimeout(resolve, 90));
-  const health = await fetch(f.base + '/health');
-  await health.text();
-  assert.equal(health.status, 200, 'pid 222 keeps the backend alive after pid 111 exits');
-  alive.delete(222);
-  assert.equal(await stoppedWithin(f.backend), true);
+  at = 40;
+  assert.equal((await poll('222')).status, 200, 'the live owner refreshes its lease');
+  at = 80;
+  await new Promise(resolve => setTimeout(resolve, 25));
+  assert.equal((await fetch(f.base + '/health')).status, 200, 'refreshed pid 222 is still inside its lease');
+  at = 95;
+  assert.equal(await stoppedWithin(f.backend), true, 'unrefreshed pid 222 expires after ownerLeaseMs');
 });
 
-test('malformed or unauthorized owner registrations never keep the backend alive', async t => {
+test('malformed or unauthorized native-model owner registrations never keep the backend alive', async t => {
+  let at = 0;
   const alive = new Set([111, 222]);
   const checked = [];
-  const f = await ownerBackendFixture(t, { owners: [111], isAlive: pid => { checked.push(pid); return alive.has(pid); } });
-  for (const owner of ['abc', '0', '-5', '1.5']) {
-    const response = await fetch(f.base + '/_runtime/native-models', { headers: {
-      authorization: 'Bearer ' + f.control().token, 'x-dmp-owner': owner,
-    } });
-    assert.equal(response.status, 200);
-    await response.text();
-  }
-  const forbidden = await fetch(f.base + '/_runtime/native-models', { headers: {
-    authorization: 'Bearer ' + '0'.repeat(64), 'x-dmp-owner': '222',
+  const f = await ownerBackendFixture(t, { owners: [111], isAlive: pid => { checked.push(pid); return alive.has(pid); },
+    now: () => at, ownerCheckMs: 5, ownerLeaseMs: 1000, legacyLeaseMs: 30 });
+  const poll = (token, owner) => fetch(f.base + '/_runtime/native-models', { headers: {
+    ...(token ? { authorization: 'Bearer ' + token } : {}), ...(owner ? { 'x-dmp-owner': owner } : {}),
   } });
-  assert.equal(forbidden.status, 403);
-  await forbidden.text();
-  await new Promise(resolve => setTimeout(resolve, 70));
+  for (const owner of ['abc', '0', '-5', '1.5']) assert.equal((await poll(f.control().token, owner)).status, 200);
+  assert.equal((await poll('0'.repeat(64), '222')).status, 403);
+  at = 40;
+  await new Promise(resolve => setTimeout(resolve, 25));
+  assert.equal((await fetch(f.base + '/health')).status, 200, 'the live initial owner still keeps the backend up');
   assert.ok(checked.length > 0, 'the watchdog checked the initial owner');
-  assert.ok(checked.every(pid => pid === 111), 'invalid or unauthorized registrations never enter the owner set');
+  assert.ok(checked.every(pid => pid === 111), 'invalid or unauthorized registrations never enter the owner map');
   alive.delete(111);
   assert.equal(await stoppedWithin(f.backend), true, 'living pid 222 was not registered by the unauthorized request');
+});
+
+test('legacy native-model polls without owner extend only the legacy grace', async t => {
+  let at = 0;
+  const f = await ownerBackendFixture(t, { owners: [], isAlive: () => false, now: () => at, ownerCheckMs: 5, legacyLeaseMs: 60 });
+  const poll = headers => fetch(f.base + '/_runtime/native-models', { headers: {
+    authorization: 'Bearer ' + f.control().token, ...(headers || {}),
+  } });
+  assert.equal((await poll()).status, 200);
+  at = 50;
+  assert.equal((await poll()).status, 200, 'a legacy poll extends the grace');
+  await new Promise(resolve => setTimeout(resolve, 20));
+  assert.equal((await fetch(f.base + '/health')).status, 200);
+  at = 100;
+  assert.equal((await poll({ 'x-dmp-owner': 'abc' })).status, 200);
+  await new Promise(resolve => setTimeout(resolve, 15));
+  assert.equal((await fetch(f.base + '/health')).status, 200, 'the valid legacy grace is still active');
+  at = 111;
+  assert.equal(await stoppedWithin(f.backend), true, 'malformed owner does not extend the legacy grace');
+});
+
+test('owner handshake validates authorization, pid and draining state', async t => {
+  let at = 0;
+  const alive = new Set([222]);
+  const f = await ownerBackendFixture(t, { owners: [], isAlive: pid => alive.has(pid), now: () => at, ownerCheckMs: 5, legacyLeaseMs: 20 });
+  const owner = (token, pid) => fetch(f.base + '/_runtime/owner', { method: 'POST', headers: {
+    ...(token ? { authorization: 'Bearer ' + token } : {}), ...(pid ? { 'x-dmp-owner': pid } : {}),
+  } });
+  assert.equal((await owner('wrong', '222')).status, 403);
+  assert.equal((await owner(f.control().token)).status, 400, 'missing owner header is rejected');
+  assert.equal((await owner(f.control().token, 'abc')).status, 400);
+  assert.equal((await owner(f.control().token, String(0x80000000))).status, 400, 'pid above the OS-safe range is rejected');
+  const ok = await owner(f.control().token, '222');
+  assert.equal(ok.status, 200);
+  assert.equal((await ok.json()).instanceId, f.control().instanceId);
+  at = 30;
+  await new Promise(resolve => setTimeout(resolve, 20));
+  assert.equal((await fetch(f.base + '/health')).status, 200, 'the handshake-registered owner survives past startup grace');
+  const crlf = String.fromCharCode(13, 10);
+  // server.close() stops accepting new sockets immediately; draining responses
+  // are observable only on a request already pipelined behind the shutdown.
+  const drainProbe = async (probeBackend, method, path) => {
+    const token = probeBackend.control().token;
+    const wireRequest = (wireMethod, wirePath, close = false) => [
+      wireMethod + ' ' + wirePath + ' HTTP/1.1',
+      'Host: 127.0.0.1',
+      'Authorization: Bearer ' + token,
+      'Content-Length: 0',
+      'x-dmp-owner: 222',
+      ...(close ? ['Connection: close'] : []),
+      '', '',
+    ].join(crlf);
+    const rawResponse = await new Promise(resolve => {
+      const socket = net.connect(probeBackend.backend.port, '127.0.0.1');
+      let data = '';
+      socket.on('data', chunk => { data += chunk.toString('latin1'); });
+      socket.on('close', () => resolve(data));
+      socket.on('error', () => resolve(data));
+      socket.write(wireRequest('POST', '/_runtime/shutdown') + wireRequest(method, path, true));
+    });
+    await probeBackend.backend.stopped;
+    return rawResponse;
+  };
+  const ownerDrain = await drainProbe(f, 'POST', '/_runtime/owner');
+  assert.ok(ownerDrain.startsWith('HTTP/1.1 200'), 'shutdown starts draining');
+  assert.ok(ownerDrain.includes('HTTP/1.1 503'), 'owner handshake sees draining 503');
+  const nativeFixture = await ownerBackendFixture(t, { owners: [], isAlive: pid => alive.has(pid), now: () => at, ownerCheckMs: 5, legacyLeaseMs: 20 });
+  const nativeDrain = await drainProbe(nativeFixture, 'GET', '/_runtime/native-models');
+  assert.ok(nativeDrain.startsWith('HTTP/1.1 200'), 'second shutdown starts draining');
+  assert.ok(nativeDrain.includes('HTTP/1.1 503'), 'native-model poll sees draining 503');
+});
+
+test('owner watchdog force-closes hanging connections after forceCloseMs', async t => {
+  let at = 0;
+  const f = await ownerBackendFixture(t, { owners: [], isAlive: () => false, now: () => at, ownerCheckMs: 5, legacyLeaseMs: 10, forceCloseMs: 30 });
+  const socket = net.connect(f.backend.port, '127.0.0.1');
+  t.after(() => socket.destroy());
+  await new Promise(resolve => socket.once('connect', resolve));
+  socket.write(Buffer.concat([
+    Buffer.from('POST /exa.api_server_pb.ApiServerService/GetChatMessage HTTP/1.1'),
+    Buffer.from([13, 10]),
+    Buffer.from('Host: x'),
+    Buffer.from([13, 10]),
+    Buffer.from('Content-Length: 100'),
+    Buffer.from([13, 10, 13, 10]),
+  ]));
+  at = 20;
+  const started = Date.now();
+  assert.equal(await stoppedWithin(f.backend, 1000), true);
+  assert.ok(Date.now() - started < 500, 'hanging connection did not block shutdown');
 });
 
 test('the owner watchdog only runs when owners are configured', async t => {

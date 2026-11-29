@@ -95,7 +95,25 @@ async function ensureBackend({ root, extensionPath, signal, log = () => {}, port
     if (health?.service !== expected.service) throw new RuntimeError('port_in_use');
     if (health.rootId && health.rootId !== expected.rootId) throw new RuntimeError('different_storage');
     if (compareVersion(health.version, expected.version) > 0) throw new RuntimeError('newer_runtime');
-    if (health.version === expected.version && health.sourceId === expected.sourceId && health.networkId === expected.networkId && health.rootId === expected.rootId && !health.draining) return health;
+    if (health.version === expected.version && health.sourceId === expected.sourceId && health.networkId === expected.networkId && health.rootId === expected.rootId && !health.draining) {
+      let control;
+      try { control = JSON.parse(fs.readFileSync(controlFile(root), 'utf8')); } catch {}
+      if (!control || control.instanceId !== health.instanceId || control.rootId !== health.rootId ||
+          control.sourceId !== health.sourceId || !/^[a-f0-9]{64}$/.test(control.token || '')) {
+        if (++controlFailures > 3) throw new RuntimeError('control_unavailable');
+        await wait(100, signal); continue;
+      }
+      controlFailures = 0;
+      try {
+        const owner = await request(base + '/_runtime/owner', { method: 'POST',
+          headers: { authorization: 'Bearer ' + control.token, 'x-dmp-owner': String(process.pid) }, signal: timeout(2000) });
+        await owner.body?.cancel();
+        if (owner.status === 403) throw new RuntimeError('control_unavailable');
+        if (owner.status === 200) return health;
+      } catch (error) { if (error instanceof RuntimeError) throw error; }
+      started = false; startupPolls = 0;
+      await wait(100, signal); continue;
+    }
     if (health.managementProtocol !== MANAGEMENT_PROTOCOL || !health.instanceId || !health.rootId ||
         !Number.isSafeInteger(health.activeRequests) || health.activeRequests < 0) throw new RuntimeError('legacy_runtime');
     if (!compatibleNotified && !health.draining && !signal?.aborted &&
@@ -201,6 +219,16 @@ async function activate(context) {
     clearTimeout(hostRefreshTimer);
     hostRefreshTimer = setTimeout(() => { hostRefreshTimer = undefined; void hostCatalog.refresh(); }, 1000);
   };
+  const recoverBackend = async signal => {
+    try {
+      await ensureBackend({ root, extensionPath: context.extensionPath, signal, log,
+        proxyUrl: vscode.workspace.getConfiguration('http').get('proxy', '') });
+      log('runtime-recovered');
+    } catch (error) {
+      const code = safeError(error).code;
+      if (code !== 'cancelled') log('runtime-recover-failed', { code });
+    }
+  };
   const refreshNativeModels = () => {
     if (activationDisposed || config().enabled === false) return Promise.resolve();
     if (syncPending) return syncPending;
@@ -209,7 +237,12 @@ async function activate(context) {
     syncPending = (async () => {
       let result;
       try { result = await readNativeModels({ root, signal: abort.signal }); }
-      catch { result = { status: 'unavailable', models: [] }; }
+      catch {
+        result = { status: 'unavailable', models: [] };
+        if (!abort.signal.aborted && generation === activationGeneration && !activationDisposed && config().enabled !== false) {
+          await recoverBackend(abort.signal);
+        }
+      }
       if (abort.signal.aborted || generation !== activationGeneration || activationDisposed || config().enabled === false) return;
       nativeCatalogStatus = result.status;
       nativeModels.clear();

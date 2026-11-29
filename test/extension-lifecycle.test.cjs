@@ -19,6 +19,9 @@ function fixture(t, initial = {}) {
   const extensionPath = path.resolve(__dirname, '..');
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   fs.writeFileSync(path.join(root, 'config.json'), JSON.stringify(initial.config ?? { providers: [] }));
+  fs.writeFileSync(path.join(root, 'runtime-control.json'), JSON.stringify({
+    instanceId: 'i', rootId: 'r', sourceId: 's', token: 'c'.repeat(64),
+  }), { mode: 0o600 });
   const commands = new Map(), logs = [], notices = [], errors = [], watchers = [];
   const agentEnv = { ...(initial.agentEnv || {}) };
   const updates = [];
@@ -48,9 +51,13 @@ function fixture(t, initial = {}) {
     },
   };
   const identity = { service: 'devin-model-picker', version: '0.1.0', sourceId: 's', networkId: 'n', rootId: 'r' };
-  let fetchImpl = async () => new Response(JSON.stringify({ ...identity, managementProtocol: 1, instanceId: 'i', activeRequests: 0, draining: false }));
-  const calls = { apply: [], remove: [], acp: [], ls: [], host: [], refresh: [], executed: [] };
+  let fetchImpl = async url => {
+    calls.fetchUrls.push(url);
+    return new Response(JSON.stringify({ ...identity, managementProtocol: 1, instanceId: 'i', activeRequests: 0, draining: false }));
+  };
+  const calls = { apply: [], remove: [], acp: [], ls: [], host: [], refresh: [], executed: [], nativeReads: 0, fetchUrls: [] };
   const native = { models: initial.nativeModels || [], release: initial.nativeRelease || [] };
+  let nativeFailures = initial.nativeFailures || 0;
   let acpInstalled = { dispose() { calls.acpDisposed = (calls.acpDisposed || 0) + 1; } };
   const overrides = {
     vscode,
@@ -71,7 +78,11 @@ function fixture(t, initial = {}) {
       calls.host.push(options); return { refresh: async () => { calls.refresh.push(1); }, dispose() {} };
     } },
     './runtime/native-models.cjs': { ...realNativeModelsModule,
-      readNativeModels: async () => ({ status: 'ready', models: native.models }),
+      readNativeModels: async () => {
+        calls.nativeReads++;
+        if (nativeFailures > 0) { nativeFailures--; throw new Error('backend gone'); }
+        return { status: 'ready', models: native.models };
+      },
       createNativeReleaseWatch: () => ({ observe: entries => { calls.releaseObserved = [...entries].map(entry => entry?.uid); return native.release; } }) },
     // The real refresh logic, but with the 1.5s debounce and 65s CLI cache
     // window collapsed so a test does not wait them out.
@@ -217,4 +228,16 @@ test('the host catalog refresh fires through the real native signature for merge
   // second refresh would never happen.
   assert.ok(f.calls.refresh.length >= 2,
     `expected the host catalog refresh on native entries, got ${f.calls.refresh.length}`);
+});
+
+test('a failed native poll triggers backend recovery', async t => {
+  const f = fixture(t, { nativeFailures: 1 });
+  await f.activate(f.context);
+  await f.until(() => f.calls.fetchUrls.filter(url => url.endsWith('/_runtime/owner')).length >= 2);
+  assert.ok(f.calls.nativeReads >= 1, 'the startup native poll failed before recovery');
+  assert.ok(f.calls.fetchUrls.filter(url => url.endsWith('/health')).length >= 2,
+    'recovery probes the backend health endpoint');
+  assert.ok(f.calls.fetchUrls.filter(url => url.endsWith('/_runtime/owner')).length >= 2,
+    'activation and recovery both register this extension host');
+  assert.ok(f.logs.some(line => line.includes('runtime-recovered')), 'successful recovery is logged');
 });
