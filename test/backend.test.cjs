@@ -256,3 +256,77 @@ test('disabled or unobserved native sidekicks never resolve a slot', async t => 
   assert.equal(data.assignment.modelUid, 'gpt-5-6-luna-high');
   assert.deepEqual(data.assignment.harnessUids, ['gpt-5p6'], 'the declared official harness is forwarded exactly');
 });
+
+function stoppedWithin(backend, ms = 1000) {
+  return new Promise(resolve => {
+    const timer = setTimeout(() => resolve(false), ms);
+    backend.stopped.then(() => { clearTimeout(timer); resolve(true); });
+  });
+}
+
+async function ownerBackendFixture(t, options = {}) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'dmp-backend-owners-'));
+  const logs = [];
+  const backend = await actualBackend.startBackend({ root, port: 0, log: (...args) => logs.push(args), ownerCheckMs: 20, ...options });
+  t.after(async () => {
+    await backend.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+  return { root, backend, logs, base: 'http://127.0.0.1:' + backend.port,
+    control: () => JSON.parse(fs.readFileSync(actualBackend.controlFile(root), 'utf8')) };
+}
+
+test('owner watchdog stops the backend after all owners exit', async t => {
+  const f = await ownerBackendFixture(t, { owners: [111], isAlive: () => false });
+  assert.equal(await stoppedWithin(f.backend), true);
+  assert.ok(f.logs.some(entry => entry[0] === 'owners-exited'));
+});
+
+test('an authenticated native-model poll registers another living owner', async t => {
+  const alive = new Set([111, 222]);
+  const f = await ownerBackendFixture(t, { owners: [111], isAlive: pid => alive.has(pid) });
+  const response = await fetch(f.base + '/_runtime/native-models', { headers: {
+    authorization: 'Bearer ' + f.control().token, 'x-dmp-owner': '222',
+  } });
+  assert.equal(response.status, 200);
+  await response.text();
+  alive.delete(111);
+  await new Promise(resolve => setTimeout(resolve, 90));
+  const health = await fetch(f.base + '/health');
+  await health.text();
+  assert.equal(health.status, 200, 'pid 222 keeps the backend alive after pid 111 exits');
+  alive.delete(222);
+  assert.equal(await stoppedWithin(f.backend), true);
+});
+
+test('malformed or unauthorized owner registrations never keep the backend alive', async t => {
+  const alive = new Set([111, 222]);
+  const checked = [];
+  const f = await ownerBackendFixture(t, { owners: [111], isAlive: pid => { checked.push(pid); return alive.has(pid); } });
+  for (const owner of ['abc', '0', '-5', '1.5']) {
+    const response = await fetch(f.base + '/_runtime/native-models', { headers: {
+      authorization: 'Bearer ' + f.control().token, 'x-dmp-owner': owner,
+    } });
+    assert.equal(response.status, 200);
+    await response.text();
+  }
+  const forbidden = await fetch(f.base + '/_runtime/native-models', { headers: {
+    authorization: 'Bearer ' + '0'.repeat(64), 'x-dmp-owner': '222',
+  } });
+  assert.equal(forbidden.status, 403);
+  await forbidden.text();
+  await new Promise(resolve => setTimeout(resolve, 70));
+  assert.ok(checked.length > 0, 'the watchdog checked the initial owner');
+  assert.ok(checked.every(pid => pid === 111), 'invalid or unauthorized registrations never enter the owner set');
+  alive.delete(111);
+  assert.equal(await stoppedWithin(f.backend), true, 'living pid 222 was not registered by the unauthorized request');
+});
+
+test('the owner watchdog only runs when owners are configured', async t => {
+  const f = await ownerBackendFixture(t, { isAlive: () => false });
+  await new Promise(resolve => setTimeout(resolve, 70));
+  const health = await fetch(f.base + '/health');
+  await health.text();
+  assert.equal(health.status, 200);
+  assert.equal(f.logs.some(entry => entry[0] === 'owners-exited'), false);
+});

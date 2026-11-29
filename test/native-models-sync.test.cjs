@@ -182,3 +182,19 @@ test('nativeSetSignature changes only with the native set, not call order', () =
   assert.notEqual(nativeSetSignature(a), nativeSetSignature([{ uid: 'x', label: 'X2' }, { uid: 'y', label: 'Y' }]),
     'label change detected');
 });
+
+test('readNativeModels sends the extension host owner pid with the authenticated poll', async t => {
+  const f = await backendFixture(t);
+  const calls = [];
+  const observingRequest = async (url, options = {}) => {
+    calls.push({ url, headers: { ...(options.headers || {}) } });
+    return fetch(url, options);
+  };
+  await readNativeModels({ root: f.root, port: f.backend.port, request: observingRequest, ownerPid: 4321 });
+  let nativeCall = calls.find(call => call.url.endsWith('/_runtime/native-models'));
+  assert.equal(nativeCall?.headers['x-dmp-owner'], '4321');
+  calls.length = 0;
+  await readNativeModels({ root: f.root, port: f.backend.port, request: observingRequest });
+  nativeCall = calls.find(call => call.url.endsWith('/_runtime/native-models'));
+  assert.equal(nativeCall?.headers['x-dmp-owner'], String(process.pid));
+});

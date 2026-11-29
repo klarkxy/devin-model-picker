@@ -31,7 +31,17 @@ function runtimeIdentity(root, freshSource = false, env = process.env) {
 }
 function controlFile(root) { return path.join(root, 'runtime-control.json'); }
 
-async function startBackend({ root, port = PORT, log = () => {} }) {
+function defaultIsAlive(pid) {
+  try { process.kill(pid, 0); return true; } catch (error) { return error.code === 'EPERM'; }
+}
+function validOwnerPid(value) {
+  return Number.isSafeInteger(value) && value > 0 ? value : undefined;
+}
+function ownerHeaderPid(value) {
+  if (typeof value !== 'string' || !/^\d+$/.test(value)) return undefined;
+  return validOwnerPid(Number(value));
+}
+async function startBackend({ root, port = PORT, log = () => {}, owners, isAlive = defaultIsAlive, ownerCheckMs = 1000 }) {
   const identity = runtimeIdentity(root);
   const instanceId = crypto.randomUUID();
   const controlToken = crypto.randomBytes(32).toString('hex');
@@ -43,6 +53,12 @@ async function startBackend({ root, port = PORT, log = () => {} }) {
   const configFile = path.join(root, 'config.json');
   const config = () => readConfig(configFile);
   const observedNatives = new Map();
+  const ownerPids = Array.isArray(owners) ? new Set() : null;
+  if (ownerPids) for (const owner of owners) {
+    const pid = validOwnerPid(owner);
+    if (pid !== undefined) ownerPids.add(pid);
+  }
+  let ownerWatch;
   const onNativeModels = entries => {
     if (!Array.isArray(entries)) return;
     for (const entry of entries) {
@@ -116,6 +132,11 @@ async function startBackend({ root, port = PORT, log = () => {} }) {
     if (body) forward(request, response, target, { body, getCatalog, log, onNativeModels });
     else { response.writeHead(502); response.end(); }
   };
+  const authorized = request => {
+    const provided = typeof request.headers.authorization === 'string' ? request.headers.authorization : '';
+    const expected = 'Bearer ' + controlToken;
+    return Buffer.byteLength(provided) === Buffer.byteLength(expected) && crypto.timingSafeEqual(Buffer.from(provided), Buffer.from(expected));
+  };
   const server = http.createServer((request, response) => {
     const pathname = new URL(request.url || '/', 'http://127.0.0.1').pathname;
     if (pathname.startsWith('/picker/')) {
@@ -133,18 +154,18 @@ async function startBackend({ root, port = PORT, log = () => {} }) {
       response.end(JSON.stringify({ ...identity, pid: process.pid, instanceId, managementProtocol: MANAGEMENT_PROTOCOL, nativeModelsProtocol: 1, activeRequests, draining })); return;
     }
     if (request.method === 'GET' && request.url === '/_runtime/native-models') {
-      const provided = typeof request.headers.authorization === 'string' ? request.headers.authorization : '';
-      const expected = 'Bearer ' + controlToken;
-      if (Buffer.byteLength(provided) !== Buffer.byteLength(expected) || !crypto.timingSafeEqual(Buffer.from(provided), Buffer.from(expected))) {
+      if (!authorized(request)) {
         response.writeHead(403); response.end(); return;
+      }
+      if (ownerPids) {
+        const ownerPid = ownerHeaderPid(request.headers['x-dmp-owner']);
+        if (ownerPid !== undefined) ownerPids.add(ownerPid);
       }
       response.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' });
       response.end(JSON.stringify({ instanceId, models: [...observedNatives.values()] })); return;
     }
     if (request.method === 'POST' && request.url === '/_runtime/shutdown') {
-      const provided = typeof request.headers.authorization === 'string' ? request.headers.authorization : '';
-      const expected = 'Bearer ' + controlToken;
-      if (Buffer.byteLength(provided) !== Buffer.byteLength(expected) || !crypto.timingSafeEqual(Buffer.from(provided), Buffer.from(expected))) {
+      if (!authorized(request)) {
         response.writeHead(403); response.end(); return;
       }
       if (activeRequests > 0) {
@@ -181,11 +202,21 @@ async function startBackend({ root, port = PORT, log = () => {} }) {
     fs.writeFileSync(temporary, JSON.stringify({ ...identity, instanceId, token: controlToken }), { mode: 0o600, flag: 'wx' });
     fs.renameSync(temporary, stateFile);
   } catch (error) { fs.rmSync(temporary, { force: true }); server.close(); throw error; }
-  function close() {
+  function close({ closeAllConnections = false } = {}) {
     if (closing) return closing;
     draining = true;
+    if (ownerWatch) {
+      clearInterval(ownerWatch);
+      ownerWatch = undefined;
+    }
     closing = new Promise(resolve => {
+      let forceConnections;
+      if (closeAllConnections) {
+        forceConnections = setTimeout(() => server.closeAllConnections?.(), 5000);
+        forceConnections.unref?.();
+      }
       server.close(() => {
+        if (forceConnections) clearTimeout(forceConnections);
         try {
           if (JSON.parse(fs.readFileSync(stateFile, 'utf8')).instanceId === instanceId) fs.unlinkSync(stateFile);
         } catch { /* Another runtime may already own the control file. */ }
@@ -194,6 +225,16 @@ async function startBackend({ root, port = PORT, log = () => {} }) {
       server.closeIdleConnections?.();
     });
     return closing;
+  }
+  if (ownerPids) {
+    ownerWatch = setInterval(() => {
+      for (const pid of ownerPids) if (!isAlive(pid)) ownerPids.delete(pid);
+      if (ownerPids.size === 0 && !closing) {
+        log('owners-exited');
+        close({ closeAllConnections: true });
+      }
+    }, ownerCheckMs);
+    ownerWatch.unref();
   }
   log('ready', { port: server.address().port, version: VERSION });
   return { port: server.address().port, close, stopped };
@@ -208,7 +249,9 @@ if (require.main === module) {
       fs.appendFileSync(logFile, JSON.stringify({ time: new Date().toISOString(), event, ...data }) + '\n', { mode: 0o600 });
     } catch {}
   };
-  startBackend({ root, log }).then(backend => {
+  const ownerArgument = Number(process.argv[3]);
+  const ownerPid = Number.isSafeInteger(ownerArgument) && ownerArgument > 0 ? ownerArgument : process.ppid;
+  startBackend({ root, log, owners: [ownerPid] }).then(backend => {
     backend.stopped.then(() => process.exit(0));
     for (const name of ['SIGTERM', 'SIGINT']) process.on(name, () => backend.close().then(() => process.exit(0)));
   }).catch(error => { log('startup-error', { code: error.code === 'EADDRINUSE' ? 'port_in_use' : 'startup_failed' }); process.exit(error.code === 'EADDRINUSE' ? 0 : 1); });

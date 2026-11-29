@@ -76,7 +76,7 @@ async function ensureBackend({ root, extensionPath, signal, log = () => {}, port
       if (!started) {
         let failed = false;
         try {
-          const child = spawnRuntime(process.execPath, [path.join(extensionPath, 'src/runtime/backend.cjs'), root], {
+          const child = spawnRuntime(process.execPath, [path.join(extensionPath, 'src/runtime/backend.cjs'), root, String(process.pid)], {
             detached: true, stdio: 'ignore', env: backendEnvironment(process.env, proxyUrl),
           });
           child.once('error', () => { failed = true; }); child.unref();

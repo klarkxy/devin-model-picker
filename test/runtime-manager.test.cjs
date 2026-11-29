@@ -208,3 +208,20 @@ test('simultaneous windows reusing an identical runtime never spawn duplicate da
   assert.equal(b.instanceId, 'new-instance');
   assert.deepEqual(f.spawns, []);
 });
+
+test('a spawned runtime receives the extension host pid as its owner argument', async t => {
+  const f = fixture(t);
+  let calls = 0;
+  await ensureBackend(f.options, {
+    fetch: async () => {
+      calls++;
+      if (calls === 1) throw new Error('Connection refused');
+      return json(f.expected);
+    },
+    spawn: f.spawn, sleep: f.sleep,
+  });
+  assert.equal(f.spawns.length, 1);
+  assert.equal(f.spawns[0][1][0], path.join(f.options.extensionPath, 'src/runtime/backend.cjs'));
+  assert.equal(f.spawns[0][1][1], f.root);
+  assert.equal(f.spawns[0][1][2], String(process.pid));
+});
