@@ -9,7 +9,7 @@ const picker = require('../media/picker.js');
 test('picker.js exports pure helpers under node', () => {
   for (const key of ['cardName', 'effortLabel', 'filterNorm', 'groupCards', 'groupFusion', 'prefillFusion',
     'defaultVariant', 'pairingTag', 'fusionPairLabel', 'triggerSelectionUid', 'triggerPairText',
-    'acceptTriggerTextNode', 'matchByEffortName', 'slotCardKey', 'reorderShared', 'migrateLegacyKeys']) {
+    'acceptTriggerTextNode', 'matchByEffortName', 'slotCardKey', 'reorderShared', 'dropSubset', 'migrateLegacyKeys']) {
     assert.equal(typeof picker[key], 'function', key);
   }
   assert.deepEqual(picker.TRIGGER_LABEL_DELAYS, [60, 300, 1000, 2500]);
@@ -547,28 +547,73 @@ test('reorderShared keeps off-screen keys in their existing positions', () => {
     ['gemini', 'kimi', 'opus']);
 });
 
-test('migrateLegacyKeys moves legacy fusion BYOK favorites and aliases to modelId keys', () => {
+test('dropSubset scopes reordering to the source favorite group', () => {
+  const visible = [
+    { prefKey: 'B', favorite: true },
+    { prefKey: 'C', favorite: true },
+    { prefKey: 'A', favorite: false },
+  ];
+  assert.deepEqual(picker.dropSubset(visible, 'C'), ['B', 'C']);
+  const subset = picker.dropSubset(visible, 'C');
+  assert.deepEqual(picker.reorderShared(['A', 'X', 'B', 'C'], subset, subset.indexOf('C'), subset.indexOf('B'), 'before'),
+    ['A', 'X', 'C', 'B'], 'only the visible favorites swap slots; filtered and non-favorite keys keep theirs');
+});
+
+test('migrateLegacyKeys uses the first candidate per family and avoids effort-label collisions', () => {
+  const baseDefault = { ref: { kind: 'byok', uid: 'dmp-p-sol-0' }, label: 'P · GPT-5.6 Sol', providerName: 'P',
+    familyKey: 'byok:p:gpt-5.6-sol', familyLabel: 'GPT-5.6 Sol', effort: null };
+  const baseHigh = { ...baseDefault, ref: { kind: 'byok', uid: 'dmp-p-sol-1' }, label: 'P · GPT-5.6 Sol High Thinking',
+    familyLabel: 'GPT-5.6 Sol High Thinking', effort: 'high' };
+  const preset = { ref: { kind: 'byok', uid: 'dmp-p-sol-high-0' }, label: 'P · GPT-5.6 Sol High', providerName: 'P',
+    familyKey: 'byok:p:gpt-5.6-sol-high', legacyFamilyLabel: 'GPT-5.6 Sol High Thinking', familyLabel: 'GPT-5.6 Sol High Thinking', effort: null };
+  const legacyKey = 'sol|5.6|high thinking';
+  const prefs = { order: [], favorites: [], hidden: [], aliases: {} };
+  const legacy = { favorites: [legacyKey], aliases: { [legacyKey]: 'Sol High' } };
+  assert.equal(picker.migrateLegacyKeys(prefs, legacy, { leads: [baseDefault, baseHigh], sidekicks: [preset] }), true);
+  assert.deepEqual(prefs.favorites, ['sol|5.6|high'], 'the separate preset receives the favorite');
+  assert.equal(prefs.aliases['sol|5.6|high'], 'Sol High');
+  assert.equal(prefs.favorites.includes('sol|5.6|'), false,
+    'the suffixed effort label does not leak the favorite onto the base model');
+  assert.deepEqual(legacy, { favorites: [], aliases: {} }, 'migrated legacy entries are consumed');
+});
+
+test('migrateLegacyKeys keeps absent models until they reappear and never resurrects user edits', () => {
   const candidate = { ref: { kind: 'byok', uid: 'dmp-p-deepseek-chat-0' }, label: 'P · DeepSeek V3.2',
     providerName: 'P', familyKey: 'byok:p:deepseek-chat', legacyFamilyLabel: 'DeepSeek V3.2', familyLabel: 'DeepSeek V3.2' };
   const candidates = { leads: [candidate], sidekicks: [] };
   const newKey = picker.cardKey(picker.cardName('deepseek-chat'));
   const legacyKey = 'deepseek|3.2|';
   const prefs = { order: [], favorites: [], hidden: [], aliases: {} };
-  const legacyFusion = { lead: { favorites: [legacyKey], aliases: { [legacyKey]: '深度求索' } }, sidekick: { favorites: [], aliases: {} } };
-  assert.equal(picker.migrateLegacyKeys(prefs, legacyFusion, candidates), true);
+  const legacy = { favorites: [legacyKey], aliases: { [legacyKey]: '深度求索' } };
+  assert.equal(picker.migrateLegacyKeys(prefs, legacy, { leads: [], sidekicks: [] }), false,
+    'a disabled/absent model is left in the persistent legacy store');
+  assert.deepEqual(legacy.favorites, [legacyKey]);
+  assert.equal(legacy.aliases[legacyKey], '深度求索');
+  assert.equal(picker.migrateLegacyKeys(prefs, legacy, candidates), true);
   assert.deepEqual(prefs.favorites, [newKey]);
   assert.equal(prefs.aliases[newKey], '深度求索');
+  assert.deepEqual(legacy, { favorites: [], aliases: {} });
 
-  const existing = { order: [], favorites: [newKey], hidden: [], aliases: { [newKey]: 'New Wins' } };
-  assert.equal(picker.migrateLegacyKeys(existing, legacyFusion, candidates), false,
-    'nothing changes when the new favorite and alias are already present');
-  assert.equal(existing.aliases[newKey], 'New Wins', 'an existing alias on the new key wins');
+  prefs.favorites = prefs.favorites.filter(key => key !== newKey);
+  assert.equal(picker.migrateLegacyKeys(prefs, legacy, candidates), false,
+    'a consumed favorite is not re-added after the user un-favorites it');
+  assert.deepEqual(prefs.favorites, []);
+
+  const aliased = { order: [], favorites: [], hidden: [], aliases: { [newKey]: 'New Wins' } };
+  const aliasLegacy = { favorites: [], aliases: { [legacyKey]: 'Legacy Loses' } };
+  assert.equal(picker.migrateLegacyKeys(aliased, aliasLegacy, candidates), true,
+    'consuming the legacy alias changes the store even though the new alias wins');
+  assert.equal(aliased.aliases[newKey], 'New Wins', 'an existing alias on the new key wins');
+  assert.deepEqual(aliasLegacy.aliases, {}, 'the legacy alias is still consumed');
 
   const same = { order: [], favorites: [], hidden: [], aliases: {} };
+  const sameLegacy = { favorites: [legacyKey], aliases: { [legacyKey]: '深度求索' } };
   const sameCandidate = { ...candidate, familyKey: 'byok:p:deepseek-v3.2' };
-  assert.equal(picker.migrateLegacyKeys(same, legacyFusion, { leads: [sameCandidate], sidekicks: [] }), false,
+  assert.equal(picker.migrateLegacyKeys(same, sameLegacy, { leads: [sameCandidate], sidekicks: [] }), false,
     'nothing changes when the legacy and modelId keys are equal');
   assert.deepEqual(same, { order: [], favorites: [], hidden: [], aliases: {} });
+  assert.deepEqual(sameLegacy, { favorites: [legacyKey], aliases: { [legacyKey]: '深度求索' } },
+    'an equal-key entry is already covered by the shared prefs and is not consumed');
 });
 
 test('fusion cards expose a canonical prefKey shared with single mode', () => {
@@ -1173,16 +1218,32 @@ test('DOM regression: trigger label clears data-devin-zh-skip on single model an
   override.fusionCandidates.sidekicks.unshift({ ref: { kind: 'native', uid: 'claude-opus-5-5-low' },
     label: 'Claude Opus 5.5 Low', providerName: 'Devin', effort: 'Low', effortOrder: 0,
     familyLabel: 'Claude Opus 5.5', familyKey: 'claude-opus-5-5', officialLeads: [] });
+  override.fusionCandidates.leads.push({ ref: { kind: 'byok', uid: 'dmp-magpie-legacy-new-id-0' },
+    label: 'Magpie · Legacy Display Name', providerName: 'Magpie', effort: null,
+    familyKey: 'byok:magpie:legacy-new-id', legacyFamilyLabel: 'Legacy Display Name' });
   vm.runInNewContext(fs.readFileSync(path.resolve(__dirname, '../dev/fixture.js'), 'utf8'), sandboxReal);
   const fiberReal = sandboxReal.DMP_FIBER({ visibleModelConfigs: sandboxReal.DMP_FIXTURE.visibleModelConfigs });
   fiberReal.hostProps.onModelSelect({ modelUid: 'claude-opus-5-5-medium' });
   bodyReal.appendChild(fiberReal.button);
   vm.runInNewContext(fs.readFileSync(path.resolve(__dirname, '../media/picker.js'), 'utf8'), sandboxReal);
+  sandboxReal.localStorage.setItem(picker.LS_KEY, JSON.stringify({
+    prefs: { order: [], favorites: [], hidden: [], aliases: {} },
+    fusionPrefs: { lead: { favorites: ['legacy||display name', 'legacy||absent'],
+      aliases: { 'legacy||display name': 'Legacy Display', 'legacy||absent': 'Legacy Absent' } },
+      sidekick: { favorites: [], aliases: { 'legacy||display name': 'Sidekick Loses' } } },
+  }));
 
   clickTrigger(realWinListeners, fiberReal.button);
   await flush();
   const realPanel = bodyReal.querySelector('.dmp-panel');
   assert.ok(realPanel, 'real-data panel opened');
+  const storedAfterOpen = JSON.parse(sandboxReal.localStorage.getItem(picker.LS_KEY));
+  assert.equal(storedAfterOpen.fusionPrefs, undefined, 'legacy fusionPrefs are consumed on the first save');
+  assert.deepEqual(storedAfterOpen.fusionLegacy, { favorites: ['legacy||absent'], aliases: { 'legacy||absent': 'Legacy Absent' } },
+    'entries for absent BYOK candidates persist in fusionLegacy');
+  assert.ok(storedAfterOpen.prefs.favorites.includes('legacy||new id'),
+    'the reappearing candidate migrates its favorite onto the modelId key');
+  assert.equal(storedAfterOpen.prefs.aliases['legacy||new id'], 'Legacy Display');
   [...realPanel.querySelectorAll('.dmp-seg button')].find(b => b.textContent === 'Fusion').click();
   await flush();
 

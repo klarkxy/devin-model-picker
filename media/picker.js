@@ -629,6 +629,15 @@ function reorderShared(order, visibleKeys, fromIndex, toIndex, mode) {
   return mergeSubsetOrder(appendNewKeys(order, visibleKeys), applyCardDrop(visibleKeys, fromIndex, toIndex, mode));
 }
 
+// Drag reorder is scoped to the source card's favorite/non-favorite group;
+// filtered-out siblings and the opposite group keep their shared-order slots.
+function dropSubset(visibleCards, sourceKey) {
+  const cards = visibleCards || [];
+  const source = cards.find(card => card.prefKey === sourceKey);
+  if (!source) return [];
+  return cards.filter(card => card.favorite === source.favorite).map(card => card.prefKey);
+}
+
 // Resolve a slot ref to the unified card key containing it. Fusion lead and
 // sidekick candidate lists differ, so the other list is the fallback.
 function slotCardKey(ref, cards, fallbackCards) {
@@ -639,28 +648,43 @@ function slotCardKey(ref, cards, fallbackCards) {
 }
 
 // Migrate legacy fusion BYOK favorites/aliases keyed by display labels onto
-// the canonical modelId card keys. Mutates prefs; returns whether it changed.
-function migrateLegacyKeys(prefs, legacyFusion, candidates) {
+// the canonical modelId card keys. Only the first candidate for a familyKey
+// represents the old card key; later effort variants may carry colliding
+// suffixed labels. Consumed legacy entries are removed so user edits are never
+// resurrected on a later migration pass. Mutates prefs and legacy; returns
+// whether either changed.
+function migrateLegacyKeys(prefs, legacy, candidates) {
   let changed = false;
-  const all = [...(candidates?.leads || []), ...(candidates?.sidekicks || [])];
-  for (const candidate of all) {
-    if (candidate?.ref?.kind !== 'byok' || !candidate.familyKey) continue;
+  const firstByFamily = new Map();
+  for (const candidate of [...(candidates?.leads || []), ...(candidates?.sidekicks || [])]) {
+    if (candidate?.ref?.kind !== 'byok' || !candidate.familyKey || firstByFamily.has(candidate.familyKey)) continue;
+    firstByFamily.set(candidate.familyKey, candidate);
+  }
+  for (const candidate of firstByFamily.values()) {
     const modelId = String(candidate.familyKey).split(':').slice(2).join(':');
     if (!modelId) continue;
     const newKey = cardKey(cardName(modelId));
     const legacyKey = cardKey(cardName(candidate.legacyFamilyLabel || candidate.familyLabel || candidate.label));
     if (!newKey || !legacyKey || newKey === legacyKey) continue;
-    for (const legacy of [legacyFusion?.lead, legacyFusion?.sidekick]) {
-      if (!legacy) continue;
-      if ((legacy.favorites || []).includes(legacyKey) && !prefs.favorites.includes(newKey)) {
-        prefs.favorites.push(newKey);
-        changed = true;
-      }
-      const alias = legacy.aliases?.[legacyKey];
-      if (alias !== undefined && prefs.aliases[newKey] === undefined) {
-        prefs.aliases[newKey] = alias;
-        changed = true;
-      }
+    const hasFavorite = (legacy?.favorites || []).includes(legacyKey);
+    const alias = legacy?.aliases?.[legacyKey];
+    const hasAlias = alias !== undefined;
+    if (!hasFavorite && !hasAlias) continue;
+    if (hasFavorite && !prefs.favorites.includes(newKey)) {
+      prefs.favorites.push(newKey);
+      changed = true;
+    }
+    if (hasAlias && prefs.aliases[newKey] === undefined) {
+      prefs.aliases[newKey] = alias;
+      changed = true;
+    }
+    if (hasFavorite) {
+      legacy.favorites = legacy.favorites.filter(key => key !== legacyKey);
+      changed = true;
+    }
+    if (hasAlias) {
+      delete legacy.aliases[legacyKey];
+      changed = true;
     }
   }
   return changed;
@@ -768,7 +792,7 @@ const exportsMap = { cardName, effortLabel, filterNorm, filterMatch, cardKey, ba
   stripEffortSuffix, fusionSlotText, clipboardStatus, pairingTag, fusionPairLabel,
   triggerSelectionUid, triggerPairText, acceptTriggerTextNode, TRIGGER_LABEL_DELAYS,
   validDraft, pickFusionSlots, hidesCard, sanitizePrefs, mergePrefs, appendNewKeys, arrangeCards, applyCardDrop, dropModeFromRatio,
-  moveCardKey, toggleKey, mergeSubsetOrder, reorderShared, matchByEffortName, slotCardKey, migrateLegacyKeys,
+  moveCardKey, toggleKey, mergeSubsetOrder, reorderShared, dropSubset, matchByEffortName, slotCardKey, migrateLegacyKeys,
   viewMode, skipsPanelHotkeys, costTagFor, selectedVariant, priceInfo,
   IDLIKE, HIDDEN_DISPLAY, LS_KEY, API_BASE };
 if (typeof module === 'object' && module.exports) { module.exports = exportsMap; return; }
@@ -1060,21 +1084,35 @@ function saveDraft() {
   } catch {}
 }
 
-// Card preferences (order/favorites/hidden/aliases) live in one shared list;
-// saving migrates legacy per-slot fusion lists away.
+// Card preferences (order/favorites/hidden/aliases) live in one shared list.
+// Legacy per-slot fusion prefs are consumed once into fusionLegacy; entries for
+// temporarily disabled BYOK models stay there until their candidates reappear.
+function fusionLegacyFrom(data) {
+  const fusion = data?.fusionPrefs && typeof data.fusionPrefs === 'object' ? data.fusionPrefs : null;
+  if (fusion) {
+    const lead = sanitizePrefs(fusion.lead), sidekick = sanitizePrefs(fusion.sidekick);
+    return { favorites: [...new Set([...lead.favorites, ...sidekick.favorites])],
+      aliases: { ...sidekick.aliases, ...lead.aliases } };
+  }
+  if (!data?.fusionLegacy || typeof data.fusionLegacy !== 'object') return null;
+  const legacy = sanitizePrefs(data.fusionLegacy);
+  return { favorites: legacy.favorites, aliases: legacy.aliases };
+}
 function loadPrefs() {
   try {
     const data = JSON.parse(localStorage.getItem(LS_KEY) || '{}');
-    const fusion = data?.fusionPrefs && typeof data.fusionPrefs === 'object' ? data.fusionPrefs : null;
-    return { prefs: mergePrefs(data), legacyFusion: fusion
-      ? { lead: sanitizePrefs(fusion.lead), sidekick: sanitizePrefs(fusion.sidekick) } : null };
-  } catch { return { prefs: mergePrefs(null), legacyFusion: null }; }
+    return { prefs: mergePrefs(data), fusionLegacy: fusionLegacyFrom(data) };
+  } catch { return { prefs: mergePrefs(null), fusionLegacy: null }; }
 }
 function savePrefs() {
   try {
     const data = JSON.parse(localStorage.getItem(LS_KEY) || '{}');
     data.prefs = panelState?.prefs || mergePrefs(null);
-    if (!panelState?.legacyFusion || panelState.legacyMigrated) delete data.fusionPrefs;
+    delete data.fusionPrefs;
+    const legacy = panelState?.fusionLegacy;
+    if (legacy && (legacy.favorites.length || Object.keys(legacy.aliases).length)) {
+      data.fusionLegacy = { favorites: [...legacy.favorites], aliases: { ...legacy.aliases } };
+    } else delete data.fusionLegacy;
     localStorage.setItem(LS_KEY, JSON.stringify(data));
   } catch {}
 }
@@ -1298,10 +1336,11 @@ function wireCardChrome(node, card, index, resolveUid) {
     node.removeAttribute('data-drop');
     if (!src || src === card || src.favorite !== card.favorite || panelState.dragIndex == null) return;
     const mode = dropModeFromRatio((event.clientX - rect.left) / Math.max(1, rect.width));
-    const keys = (panelState.visibleCards || []).map(item => item.prefKey);
+    const keys = dropSubset(panelState.visibleCards || [], src.prefKey);
+    const fromIndex = keys.indexOf(src.prefKey);
     const toIndex = keys.indexOf(card.prefKey);
-    if (toIndex < 0) return;
-    activePrefs().order = reorderShared(activePrefs().order, keys, panelState.dragIndex, toIndex, mode);
+    if (fromIndex < 0 || toIndex < 0) return;
+    activePrefs().order = reorderShared(activePrefs().order, keys, fromIndex, toIndex, mode);
     savePrefs();
     rerenderGrid();
   });
@@ -1332,6 +1371,12 @@ async function pickerPost(path, body) {
   return data;
 }
 
+function migrateFusionLegacy() {
+  if (!panelState?.fusionLegacy || !lastState?.fusionCandidates) return;
+  migrateLegacyKeys(panelState.prefs, panelState.fusionLegacy, lastState.fusionCandidates);
+  savePrefs();
+}
+
 // After a write, the catalog updates once config.json has propagated to the
 // host — poll until every BYOK uid is visible again. Visibility toggles land
 // within seconds; new uids (connect/refresh/delete) must also wait out the
@@ -1343,6 +1388,7 @@ async function pollForRefresh(longWait = false) {
   while (panelState && Date.now() < deadline) {
     await new Promise(resolve => setTimeout(resolve, 500));
     await fetchState();
+    migrateFusionLegacy();
     refreshLocated();
     const visible = new Set((panelState?.located?.host?.visibleModelConfigs || []).map(model => model.modelUid));
     if (!Object.keys(lastState?.byok || {}).some(uid => !visible.has(uid))) break;
@@ -2219,7 +2265,7 @@ function openPanel(trigger, located) {
   panelState = { trigger, located, mode: startsFusion ? 'fusion' : 'single', filter: '',
     value, activeSlot: 'lead', cardStates: new Map(),
     fusionSlots: { lead: null, sidekick: null },
-    prefs: loadedPrefs.prefs, legacyFusion: loadedPrefs.legacyFusion, legacyMigrated: false, menu: null, editing: null,
+    prefs: loadedPrefs.prefs, fusionLegacy: loadedPrefs.fusionLegacy, menu: null, editing: null,
     dragIndex: null, suppressClick: false, status: '',
     providers: [], provSel: 'devin', provSearch: '', provOnlyShown: false,
     provEdit: null, provConfirmDelete: false, provError: '' };
@@ -2276,11 +2322,7 @@ function openPanel(trigger, located) {
   document.body.appendChild(panel);
   void fetchState().then(() => {
     if (!panelState) return;
-    if (panelState.legacyFusion && lastState?.fusionCandidates) {
-      migrateLegacyKeys(panelState.prefs, panelState.legacyFusion, lastState.fusionCandidates);
-      panelState.legacyMigrated = true;
-      savePrefs();
-    }
+    migrateFusionLegacy();
     const prefill = pickFusionSlots(panelState.value, lastState, lastState?.fusionCandidates, loadDraft());
     panelState.fusionSlots.lead = panelState.fusionSlots.lead || prefill.lead;
     panelState.fusionSlots.sidekick = panelState.fusionSlots.sidekick || prefill.sidekick;
