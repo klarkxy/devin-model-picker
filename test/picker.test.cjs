@@ -9,7 +9,7 @@ const picker = require('../media/picker.js');
 test('picker.js exports pure helpers under node', () => {
   for (const key of ['cardName', 'effortLabel', 'filterNorm', 'groupCards', 'groupFusion', 'prefillFusion',
     'defaultVariant', 'pairingTag', 'fusionPairLabel', 'triggerSelectionUid', 'triggerPairText',
-    'acceptTriggerTextNode']) {
+    'acceptTriggerTextNode', 'matchByEffortName', 'slotCardKey', 'reorderShared', 'migrateLegacyKeys']) {
     assert.equal(typeof picker[key], 'function', key);
   }
   assert.deepEqual(picker.TRIGGER_LABEL_DELAYS, [60, 300, 1000, 2500]);
@@ -495,6 +495,80 @@ test('mergeSubsetOrder folds a reordered visible subset back into the full order
   const full = ['a', 'b', 'c', 'd', 'e'];
   const visible = ['b', 'd', 'e'];           // user reorders only these
   assert.deepEqual(picker.mergeSubsetOrder(full, ['e', 'b', 'd']), ['a', 'e', 'c', 'b', 'd']);
+});
+
+test('matchByEffortName matches names across family-local effort orders', () => {
+  const nativeFamily = { toggles: [], variants: [
+    { uid: 'native-low', effort: 'Low', effortOrder: 0, toggles: {} },
+    { uid: 'native-medium', effort: 'Medium', effortOrder: 1, toggles: {} },
+    { uid: 'native-high', effort: 'High', effortOrder: 2, toggles: {} },
+  ] };
+  const byokFamily = { toggles: [], variants: [
+    { uid: 'byok-default', effort: null, effortOrder: 0, toggles: {} },
+    { uid: 'byok-low', effort: 'low', effortOrder: 1, toggles: {} },
+    { uid: 'byok-medium', effort: 'medium', effortOrder: 2, toggles: {} },
+    { uid: 'byok-high', effort: 'high', effortOrder: 3, toggles: {} },
+  ] };
+  assert.equal(picker.matchByEffortName(byokFamily, nativeFamily.variants[1].effort, nativeFamily.variants[1].toggles).uid, 'byok-medium');
+  assert.equal(picker.matchByEffortName(byokFamily, 'missing-effort', {}).uid, 'byok-default',
+    'missing target effort falls back to the target family default');
+  assert.equal(picker.matchByEffortName(byokFamily, null, {}).uid, 'byok-default');
+  const toggled = { toggles: ['fast'], variants: [
+    { uid: 'plain', effort: 'high', toggles: { fast: 0 } },
+    { uid: 'fast', effort: 'high', toggles: { fast: 1 } },
+  ] };
+  assert.equal(picker.matchByEffortName(toggled, 'High', { fast: 1 }).uid, 'fast',
+    'same-effort exact toggle state wins');
+  assert.equal(picker.matchByEffortName(toggled, 'High', { fast: 0 }).uid, 'plain');
+  assert.equal(picker.matchByEffortName({ toggles: [], variants: [{ uid: 'off', effort: 'off', toggles: {} }] }, 'none', {}).uid, 'off',
+    'none and off normalize to the same effort');
+});
+
+test('slotCardKey resolves occupancy across lead and sidekick candidate cards', () => {
+  const leadCandidates = [
+    { ref: { kind: 'native', uid: 'native-opus-lead-only' }, label: 'Claude Opus 5.5 High', providerName: 'Devin',
+      effort: 'High', effortOrder: 2, familyLabel: 'Claude Opus 5.5', familyKey: 'claude-opus-5-5' },
+  ];
+  const sidekickCandidates = [
+    { ref: { kind: 'byok', uid: 'dmp-p-opus' }, label: 'Claude Opus 5.5', providerName: 'Magpie',
+      effort: null, familyLabel: 'Claude Opus 5.5', familyKey: 'byok:p:claude-opus-5-5' },
+  ];
+  const leadCards = picker.groupFusion(leadCandidates, new Map());
+  const sidekickCards = picker.groupFusion(sidekickCandidates, new Map());
+  assert.equal(picker.slotCardKey(leadCandidates[0].ref, leadCards, sidekickCards), 'opus|5.5|');
+  assert.equal(picker.slotCardKey(sidekickCandidates[0].ref, sidekickCards, leadCards), 'opus|5.5|',
+    'lead-only native and sidekick BYOK variants resolve to the same card key');
+  assert.equal(picker.slotCardKey({ kind: 'native', uid: 'missing' }, leadCards, sidekickCards), null);
+  assert.equal(picker.slotCardKey(null, leadCards, sidekickCards), null);
+});
+
+test('reorderShared keeps off-screen keys in their existing positions', () => {
+  assert.deepEqual(picker.reorderShared(['gemini', 'opus', 'kimi'], ['opus', 'kimi'], 1, 0, 'before'),
+    ['gemini', 'kimi', 'opus']);
+});
+
+test('migrateLegacyKeys moves legacy fusion BYOK favorites and aliases to modelId keys', () => {
+  const candidate = { ref: { kind: 'byok', uid: 'dmp-p-deepseek-chat-0' }, label: 'P · DeepSeek V3.2',
+    providerName: 'P', familyKey: 'byok:p:deepseek-chat', legacyFamilyLabel: 'DeepSeek V3.2', familyLabel: 'DeepSeek V3.2' };
+  const candidates = { leads: [candidate], sidekicks: [] };
+  const newKey = picker.cardKey(picker.cardName('deepseek-chat'));
+  const legacyKey = 'deepseek|3.2|';
+  const prefs = { order: [], favorites: [], hidden: [], aliases: {} };
+  const legacyFusion = { lead: { favorites: [legacyKey], aliases: { [legacyKey]: '深度求索' } }, sidekick: { favorites: [], aliases: {} } };
+  assert.equal(picker.migrateLegacyKeys(prefs, legacyFusion, candidates), true);
+  assert.deepEqual(prefs.favorites, [newKey]);
+  assert.equal(prefs.aliases[newKey], '深度求索');
+
+  const existing = { order: [], favorites: [newKey], hidden: [], aliases: { [newKey]: 'New Wins' } };
+  assert.equal(picker.migrateLegacyKeys(existing, legacyFusion, candidates), false,
+    'nothing changes when the new favorite and alias are already present');
+  assert.equal(existing.aliases[newKey], 'New Wins', 'an existing alias on the new key wins');
+
+  const same = { order: [], favorites: [], hidden: [], aliases: {} };
+  const sameCandidate = { ...candidate, familyKey: 'byok:p:deepseek-v3.2' };
+  assert.equal(picker.migrateLegacyKeys(same, legacyFusion, { leads: [sameCandidate], sidekicks: [] }), false,
+    'nothing changes when the legacy and modelId keys are equal');
+  assert.deepEqual(same, { order: [], favorites: [], hidden: [], aliases: {} });
 });
 
 test('fusion cards expose a canonical prefKey shared with single mode', () => {
@@ -1093,6 +1167,12 @@ test('DOM regression: trigger label clears data-devin-zh-skip on single model an
   // 2) Open panel in Fusion mode with real-data snapshot + fixture to inspect blocked lead card and official/unofficial sidekick cards.
   const { sandbox: sandboxReal, body: bodyReal, winListeners: realWinListeners } = createDomSandbox();
   vm.runInNewContext(fs.readFileSync(path.resolve(__dirname, '../dev/real-data.js'), 'utf8'), sandboxReal);
+  const override = sandboxReal.DMP_STATE_OVERRIDE;
+  override.fusionCandidates.sidekicks = override.fusionCandidates.sidekicks
+    .filter(item => item.ref.uid !== 'claude-opus-5-5-medium');
+  override.fusionCandidates.sidekicks.unshift({ ref: { kind: 'native', uid: 'claude-opus-5-5-low' },
+    label: 'Claude Opus 5.5 Low', providerName: 'Devin', effort: 'Low', effortOrder: 0,
+    familyLabel: 'Claude Opus 5.5', familyKey: 'claude-opus-5-5', officialLeads: [] });
   vm.runInNewContext(fs.readFileSync(path.resolve(__dirname, '../dev/fixture.js'), 'utf8'), sandboxReal);
   const fiberReal = sandboxReal.DMP_FIBER({ visibleModelConfigs: sandboxReal.DMP_FIXTURE.visibleModelConfigs });
   fiberReal.hostProps.onModelSelect({ modelUid: 'claude-opus-5-5-medium' });
