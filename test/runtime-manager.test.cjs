@@ -26,21 +26,96 @@ function fixture(t) {
   const old = { ...expected, version: '0.0.1', sourceId: 'a'.repeat(64), instanceId: 'old-instance' };
   const token = 'b'.repeat(64), logs = [], spawns = [], waits = [];
   fs.writeFileSync(controlFile(root), JSON.stringify({ ...old, token }), { mode: 0o600 });
-  return { root, expected, old, token, logs, spawns, waits,
+  const writeControl = health => fs.writeFileSync(controlFile(root), JSON.stringify({ ...health, token }), { mode: 0o600 });
+  const fixture = { root, expected, old, token, logs, spawns, waits, writeControl,
     options: { root, extensionPath: path.resolve(__dirname, '..'), log: (...args) => logs.push(args) },
-    spawn(...args) { spawns.push(args); const child = new EventEmitter(); child.unref = () => {}; return child; },
+    spawn(...args) {
+      spawns.push(args);
+      writeControl(expected);
+      const child = new EventEmitter(); child.unref = () => {}; return child;
+    },
     sleep: async ms => { waits.push(ms); },
   };
+  return fixture;
 }
 const json = value => new Response(JSON.stringify(value), { headers: { 'content-type': 'application/json' } });
+function ownerAware(f, fetch, ownerCalls = []) {
+  return async (url, options = {}) => {
+    if (url.endsWith('/_runtime/owner')) {
+      ownerCalls.push({ url, options });
+      assert.equal(options.method, 'POST');
+      assert.equal(options.headers.authorization, 'Bearer ' + f.token);
+      assert.equal(options.headers['x-dmp-owner'], String(process.pid));
+      return json({ instanceId: JSON.parse(fs.readFileSync(controlFile(f.root), 'utf8')).instanceId });
+    }
+    return fetch(url, options);
+  };
+}
 
-test('app updates reuse an identical user-installed runtime without spawn or shutdown', async t => {
+test('app updates reuse an identical user-installed runtime after registering this host as an owner', async t => {
   const f = fixture(t);
-  let calls = 0;
-  const health = await ensureBackend(f.options, { fetch: async url => { calls++; assert.ok(url.endsWith('/health')); return json(f.expected); }, spawn: f.spawn, sleep: f.sleep });
+  f.writeControl(f.expected);
+  let healthCalls = 0;
+  const ownerCalls = [];
+  const health = await ensureBackend(f.options, { fetch: ownerAware(f, async url => {
+    healthCalls++;
+    assert.ok(url.endsWith('/health'));
+    return json(f.expected);
+  }, ownerCalls), spawn: f.spawn, sleep: f.sleep });
   assert.equal(health.sourceId, f.expected.sourceId);
-  assert.equal(calls, 1);
+  assert.equal(healthCalls, 1);
+  assert.equal(ownerCalls.length, 1, 'reuse registers this extension host before resolving');
   assert.deepEqual(f.spawns, []);
+});
+
+test('an identical runtime is not reused without matching control ownership', async t => {
+  const f = fixture(t);
+  f.writeControl({ ...f.expected, instanceId: 'different-instance' });
+  const ownerCalls = [];
+  await assert.rejects(ensureBackend(f.options, {
+    fetch: ownerAware(f, async url => { assert.ok(url.endsWith('/health')); return json(f.expected); }, ownerCalls),
+    spawn: f.spawn, sleep: f.sleep,
+  }), error => error.code === 'control_unavailable');
+  assert.equal(ownerCalls.length, 0, 'owner registration never uses a mismatched control token');
+  assert.deepEqual(f.spawns, []);
+});
+
+test('a forbidden owner handshake rejects reuse instead of re-probing forever', async t => {
+  const f = fixture(t);
+  f.writeControl(f.expected);
+  await assert.rejects(ensureBackend(f.options, {
+    fetch: async url => {
+      if (url.endsWith('/_runtime/owner')) return new Response('{}', { status: 403 });
+      assert.ok(url.endsWith('/health'));
+      return json(f.expected);
+    }, spawn: f.spawn, sleep: f.sleep,
+  }), error => error.code === 'control_unavailable');
+  assert.deepEqual(f.spawns, []);
+});
+
+test('an owner handshake busy response re-probes and respawns when the runtime disappears', async t => {
+  const f = fixture(t);
+  f.writeControl(f.expected);
+  let healthCalls = 0, ownerCalls = 0;
+  const health = await ensureBackend(f.options, {
+    fetch: async (url, options = {}) => {
+      if (url.endsWith('/_runtime/owner')) {
+        ownerCalls++;
+        if (ownerCalls === 1) return new Response('{}', { status: 503 });
+        assert.equal(options.headers.authorization, 'Bearer ' + f.token);
+        assert.equal(options.headers['x-dmp-owner'], String(process.pid));
+        return json({ instanceId: JSON.parse(fs.readFileSync(controlFile(f.root), 'utf8')).instanceId });
+      }
+      healthCalls++;
+      if (healthCalls === 1) return json(f.expected);
+      if (healthCalls === 2) throw new Error('Connection refused');
+      return json(f.expected);
+    }, spawn: f.spawn, sleep: f.sleep,
+  });
+  assert.equal(health.instanceId, 'new-instance');
+  assert.equal(ownerCalls, 2, 'the first busy handshake is retried after respawn');
+  assert.equal(f.spawns.length, 1, 'the disappeared runtime is respawned after the busy handshake loop');
+  assert.ok(f.waits.includes(100));
 });
 
 test('upgrades wait for active work, authenticate graceful shutdown, then verify the new runtime', async t => {
@@ -59,7 +134,7 @@ test('upgrades wait for active work, authenticate graceful shutdown, then verify
     if (healthCalls === 3) throw new Error('Connection refused');
     return json(f.expected);
   };
-  const health = await ensureBackend(f.options, { fetch, spawn: f.spawn, sleep: f.sleep });
+  const health = await ensureBackend(f.options, { fetch: ownerAware(f, fetch), spawn: f.spawn, sleep: f.sleep });
   assert.equal(health.instanceId, 'new-instance');
   assert.equal(shutdowns, 1);
   assert.equal(f.spawns.length, 1);
@@ -71,10 +146,11 @@ test('a busy shutdown race keeps serving and retries after completion', async t 
   const f = fixture(t);
   let shutdowns = 0;
   const health = await ensureBackend(f.options, {
-    fetch: async url => {
+    fetch: ownerAware(f, async url => {
       if (url.endsWith('/_runtime/shutdown')) return new Response('{}', { status: ++shutdowns === 1 ? 409 : 200 });
+      if (shutdowns >= 2) f.writeControl(f.expected);
       return json(shutdowns < 2 ? f.old : f.expected);
-    }, spawn: f.spawn, sleep: f.sleep,
+    }), spawn: f.spawn, sleep: f.sleep,
   });
   assert.equal(shutdowns, 2);
   assert.equal(health.instanceId, 'new-instance');
@@ -85,10 +161,11 @@ test('another window completing the update prevents an unnecessary duplicate lau
   const f = fixture(t);
   let stopped = false;
   await ensureBackend(f.options, {
-    fetch: async url => {
+    fetch: ownerAware(f, async url => {
       if (url.endsWith('/_runtime/shutdown')) { stopped = true; throw new Error('Connection closed'); }
+      if (stopped) f.writeControl(f.expected);
       return json(stopped ? f.expected : f.old);
-    }, spawn: f.spawn, sleep: f.sleep,
+    }), spawn: f.spawn, sleep: f.sleep,
   });
   assert.deepEqual(f.spawns, []);
 });
@@ -175,9 +252,10 @@ test('incompatible and identical runtimes never invoke the compatible callback',
     assert.deepEqual(f.spawns, []);
   }
   const f = fixture(t);
+  f.writeControl(f.expected);
   let notified = 0;
   await ensureBackend({ ...f.options, onCompatibleRuntime: () => { notified++; } }, {
-    fetch: async () => json(f.expected), spawn: f.spawn, sleep: f.sleep,
+    fetch: ownerAware(f, async () => json(f.expected)), spawn: f.spawn, sleep: f.sleep,
   });
   assert.equal(notified, 0, 'an identical runtime resolves without the pending callback');
 });
@@ -200,11 +278,29 @@ test('unloading during a busy wait still aborts the upgrade after the compatible
 
 test('simultaneous windows reusing an identical runtime never spawn duplicate daemons', async t => {
   const f = fixture(t);
+  f.writeControl(f.expected);
   const [a, b] = await Promise.all([
-    ensureBackend(f.options, { fetch: async () => json(f.expected), spawn: f.spawn, sleep: f.sleep }),
-    ensureBackend(f.options, { fetch: async () => json(f.expected), spawn: f.spawn, sleep: f.sleep }),
+    ensureBackend(f.options, { fetch: ownerAware(f, async () => json(f.expected)), spawn: f.spawn, sleep: f.sleep }),
+    ensureBackend(f.options, { fetch: ownerAware(f, async () => json(f.expected)), spawn: f.spawn, sleep: f.sleep }),
   ]);
   assert.equal(a.instanceId, 'new-instance');
   assert.equal(b.instanceId, 'new-instance');
   assert.deepEqual(f.spawns, []);
+});
+
+test('a spawned runtime receives the extension host pid as its owner argument', async t => {
+  const f = fixture(t);
+  let calls = 0;
+  await ensureBackend(f.options, {
+    fetch: async () => {
+      calls++;
+      if (calls === 1) throw new Error('Connection refused');
+      return json(f.expected);
+    },
+    spawn: f.spawn, sleep: f.sleep,
+  });
+  assert.equal(f.spawns.length, 1);
+  assert.equal(f.spawns[0][1][0], path.join(f.options.extensionPath, 'src/runtime/backend.cjs'));
+  assert.equal(f.spawns[0][1][1], f.root);
+  assert.equal(f.spawns[0][1][2], String(process.pid));
 });

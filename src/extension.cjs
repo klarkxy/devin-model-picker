@@ -10,7 +10,7 @@ const { createLsBridge } = require('./runtime/bridge.cjs');
 const { backendEnvironment } = require('./runtime/backend-env.cjs');
 const { runtimeIdentity, controlFile, PORT, MANAGEMENT_PROTOCOL } = require('./runtime/backend.cjs');
 const { readReceipt, remember, saveReceipt, valueAt, restoreObject, permitted } = require('./lifecycle/owned-settings.cjs');
-const { readNativeModels, nativeSetSignature, createNativeReleaseWatch } = require('./runtime/native-models.cjs');
+const { readNativeModels, renewOwnerLease, nativeSetSignature, createNativeReleaseWatch } = require('./runtime/native-models.cjs');
 const { createPickerRefresh } = require('./runtime/picker-refresh.cjs');
 const { isHostDisabled } = require('./lifecycle/host-disabled.cjs');
 const { applyInjection, removeInjection } = require('./inject.cjs');
@@ -76,7 +76,7 @@ async function ensureBackend({ root, extensionPath, signal, log = () => {}, port
       if (!started) {
         let failed = false;
         try {
-          const child = spawnRuntime(process.execPath, [path.join(extensionPath, 'src/runtime/backend.cjs'), root], {
+          const child = spawnRuntime(process.execPath, [path.join(extensionPath, 'src/runtime/backend.cjs'), root, String(process.pid)], {
             detached: true, stdio: 'ignore', env: backendEnvironment(process.env, proxyUrl),
           });
           child.once('error', () => { failed = true; }); child.unref();
@@ -95,7 +95,25 @@ async function ensureBackend({ root, extensionPath, signal, log = () => {}, port
     if (health?.service !== expected.service) throw new RuntimeError('port_in_use');
     if (health.rootId && health.rootId !== expected.rootId) throw new RuntimeError('different_storage');
     if (compareVersion(health.version, expected.version) > 0) throw new RuntimeError('newer_runtime');
-    if (health.version === expected.version && health.sourceId === expected.sourceId && health.networkId === expected.networkId && health.rootId === expected.rootId && !health.draining) return health;
+    if (health.version === expected.version && health.sourceId === expected.sourceId && health.networkId === expected.networkId && health.rootId === expected.rootId && !health.draining) {
+      let control;
+      try { control = JSON.parse(fs.readFileSync(controlFile(root), 'utf8')); } catch {}
+      if (!control || control.instanceId !== health.instanceId || control.rootId !== health.rootId ||
+          control.sourceId !== health.sourceId || !/^[a-f0-9]{64}$/.test(control.token || '')) {
+        if (++controlFailures > 3) throw new RuntimeError('control_unavailable');
+        await wait(100, signal); continue;
+      }
+      controlFailures = 0;
+      try {
+        const owner = await request(base + '/_runtime/owner', { method: 'POST',
+          headers: { authorization: 'Bearer ' + control.token, 'x-dmp-owner': String(process.pid) }, signal: timeout(2000) });
+        await owner.body?.cancel();
+        if (owner.status === 403) throw new RuntimeError('control_unavailable');
+        if (owner.status === 200) return health;
+      } catch (error) { if (error instanceof RuntimeError) throw error; }
+      started = false; startupPolls = 0;
+      await wait(100, signal); continue;
+    }
     if (health.managementProtocol !== MANAGEMENT_PROTOCOL || !health.instanceId || !health.rootId ||
         !Number.isSafeInteger(health.activeRequests) || health.activeRequests < 0) throw new RuntimeError('legacy_runtime');
     if (!compatibleNotified && !health.draining && !signal?.aborted &&
@@ -134,6 +152,13 @@ async function activate(context) {
   const output = vscode.window.createOutputChannel('Devin Model Picker');
   context.subscriptions.push(output);
   const log = (event, data) => output.appendLine(JSON.stringify({ time: new Date().toISOString(), event, ...(data || {}) }));
+  const root = context.globalStorageUri.fsPath, configFile = path.join(root, 'config.json');
+  fs.mkdirSync(root, { recursive: true, mode: 0o700 });
+  // Owner renewal is unconditional: disabling the extension must not strand
+  // CLI sessions that still point at the shared local backend.
+  const ownerHeartbeat = setInterval(() => { void renewOwnerLease({ root, request: fetch }); }, 15000);
+  ownerHeartbeat.unref?.();
+  context.subscriptions.push({ dispose: () => clearInterval(ownerHeartbeat) });
   const legacy = vscode.extensions.getExtension('local.devin-fusion-byok');
   if (legacy?.isActive) {
     log('legacy-extension-active');
@@ -144,8 +169,6 @@ async function activate(context) {
   // disabled copy should still be able to offer a fix release.
   try { require('./update.cjs').createUpdateHost({ vscode, context, log }); }
   catch { log('update-host-unavailable'); }
-  const root = context.globalStorageUri.fsPath, configFile = path.join(root, 'config.json');
-  fs.mkdirSync(root, { recursive: true, mode: 0o700 });
   if (!fs.existsSync(configFile)) writeConfig(configFile, importLegacy());
   const config = () => readConfig(configFile);
   let hostCatalog;
@@ -201,6 +224,28 @@ async function activate(context) {
     clearTimeout(hostRefreshTimer);
     hostRefreshTimer = setTimeout(() => { hostRefreshTimer = undefined; void hostCatalog.refresh(); }, 1000);
   };
+  const recoverBackend = async signal => {
+    try {
+      // A native-catalog parse/size failure is not a runtime failure. Replace
+      // the backend only when even a bare health probe cannot connect.
+      const timeout = signal ? AbortSignal.any([signal, AbortSignal.timeout(1000)]) : AbortSignal.timeout(1000);
+      let reachable = false;
+      try {
+        const probe = await fetch('http://127.0.0.1:' + PORT + '/health', { signal: timeout });
+        reachable = true;
+        try { await probe.body?.cancel?.(); } catch {}
+      } catch (error) {
+        if (signal?.aborted) throw new RuntimeError('cancelled');
+      }
+      if (reachable) return;
+      await ensureBackend({ root, extensionPath: context.extensionPath, signal, log,
+        proxyUrl: vscode.workspace.getConfiguration('http').get('proxy', '') });
+      log('runtime-recovered');
+    } catch (error) {
+      const code = safeError(error).code;
+      if (code !== 'cancelled') log('runtime-recover-failed', { code });
+    }
+  };
   const refreshNativeModels = () => {
     if (activationDisposed || config().enabled === false) return Promise.resolve();
     if (syncPending) return syncPending;
@@ -209,7 +254,12 @@ async function activate(context) {
     syncPending = (async () => {
       let result;
       try { result = await readNativeModels({ root, signal: abort.signal }); }
-      catch { result = { status: 'unavailable', models: [] }; }
+      catch {
+        result = { status: 'unavailable', models: [] };
+        if (!abort.signal.aborted && generation === activationGeneration && !activationDisposed && config().enabled !== false) {
+          await recoverBackend(abort.signal);
+        }
+      }
       if (abort.signal.aborted || generation !== activationGeneration || activationDisposed || config().enabled === false) return;
       nativeCatalogStatus = result.status;
       nativeModels.clear();

@@ -1,7 +1,24 @@
 'use strict';
 const fs = require('node:fs');
 const { runtimeIdentity, controlFile, PORT } = require('./backend.cjs');
-async function readNativeModels({ root, port = PORT, signal, request = fetch }) {
+
+// Owner lease renewal is independent of native-model synchronization: even a
+// disabled extension heartbeat keeps CLI sessions pointed at the shared backend
+// alive. Every failure is deliberately ignored; recovery/spawning belongs to
+// the enabled runtime manager, never to this heartbeat.
+async function renewOwnerLease({ root, port = PORT, request = fetch, ownerPid = process.pid, timeoutMs = 2000 } = {}) {
+  let control;
+  try { control = JSON.parse(fs.readFileSync(controlFile(root), 'utf8')); } catch { return false; }
+  if (!control || typeof control !== 'object' || !/^[a-f0-9]{64}$/.test(control.token || '')) return false;
+  try {
+    const response = await request('http://127.0.0.1:' + port + '/_runtime/owner', { method: 'POST',
+      headers: { authorization: 'Bearer ' + control.token, 'x-dmp-owner': String(ownerPid) },
+      signal: AbortSignal.timeout(timeoutMs) });
+    try { await response?.body?.cancel?.(); } catch {}
+    return response?.status === 200;
+  } catch { return false; }
+}
+async function readNativeModels({ root, port = PORT, signal, request = fetch, ownerPid = process.pid }) {
   const timeout = signal ? AbortSignal.any([signal, AbortSignal.timeout(2000)]) : AbortSignal.timeout(2000);
   const base = 'http://127.0.0.1:' + port;
   // A pooled keep-alive socket to a runtime that just restarted on the same port
@@ -30,7 +47,7 @@ async function readNativeModels({ root, port = PORT, signal, request = fetch }) 
   if (health.nativeModelsProtocol !== 1) return { status: 'unsupported', models: [] };
   const control = JSON.parse(fs.readFileSync(controlFile(root), 'utf8'));
   if (control.rootId !== health.rootId || control.instanceId !== health.instanceId || control.sourceId !== health.sourceId || !/^[a-f0-9]{64}$/.test(control.token || '')) throw new Error('native_catalog_identity');
-  const data = await read(base + '/_runtime/native-models', { authorization: 'Bearer ' + control.token });
+  const data = await read(base + '/_runtime/native-models', { authorization: 'Bearer ' + control.token, 'x-dmp-owner': String(ownerPid) });
   if (data.instanceId !== health.instanceId || !Array.isArray(data.models)) throw new Error('native_catalog_identity');
   const models = data.models.map(entry => {
     if (!entry || typeof entry.uid !== 'string' || !entry.uid || entry.uid.length > 256 || /^(?:fusion-)?dmp-/.test(entry.uid) ||
@@ -130,4 +147,4 @@ function createNativeReleaseWatch({ graceMs = RELEASE_GRACE_MS, now = Date.now }
     },
   };
 }
-module.exports = { readNativeModels, nativeSetSignature, createNativeReleaseWatch, RELEASE_GRACE_MS };
+module.exports = { readNativeModels, renewOwnerLease, nativeSetSignature, createNativeReleaseWatch, RELEASE_GRACE_MS };
