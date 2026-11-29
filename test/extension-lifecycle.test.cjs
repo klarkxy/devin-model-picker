@@ -23,6 +23,25 @@ function fixture(t, initial = {}) {
     instanceId: 'i', rootId: 'r', sourceId: 's', token: 'c'.repeat(64),
   }), { mode: 0o600 });
   const commands = new Map(), logs = [], notices = [], errors = [], watchers = [], intervals = [];
+  const intervalHandles = new Map(), clearedIntervals = [];
+  let nextIntervalId = 1;
+  const setIntervalStub = (fn, ms) => {
+    const timer = { id: nextIntervalId++, ref() { return this; }, unref() { return this; } };
+    const entry = { fn, ms, timer, cleared: false };
+    intervals.push(entry);
+    intervalHandles.set(timer, entry);
+    return timer;
+  };
+  const clearIntervalStub = timer => {
+    clearedIntervals.push(timer);
+    const entry = intervalHandles.get(timer);
+    if (entry) entry.cleared = true;
+  };
+  const fireInterval = timer => {
+    const entry = intervalHandles.get(timer);
+    if (!entry || entry.cleared) throw new Error('interval is not active');
+    entry.fn();
+  };
   const agentEnv = { ...(initial.agentEnv || {}) };
   const updates = [];
   const settings = {
@@ -112,12 +131,8 @@ function fixture(t, initial = {}) {
   vm.runInNewContext(fs.readFileSync(filename, 'utf8'), {
     module, exports: module.exports, process, Buffer, URL,
     AbortController, AbortSignal,
-    setInterval: (fn, ms) => {
-      const timer = setInterval(fn, ms);
-      intervals.push({ fn, ms, timer });
-      return timer;
-    },
-    clearInterval,
+    setInterval: setIntervalStub,
+    clearInterval: clearIntervalStub,
     setTimeout: (fn, _ms) => setTimeout(fn, 0), clearTimeout,
     fetch: (...args) => fetchImpl(...args),
     require: name => Object.hasOwn(overrides, name) ? overrides[name] : realRequire(name),
@@ -127,6 +142,7 @@ function fixture(t, initial = {}) {
       update: async (k, v) => v === undefined ? state.delete(k) : state.set(k, v) } };
   t.after(async () => { try { await module.exports.deactivate(); } catch {} context.subscriptions.forEach(s => s.dispose?.()); });
   return { ...module.exports, context, root, commands, logs, notices, errors, calls, agentEnv, updates, native, intervals,
+    clearedIntervals, fireInterval,
     setHostDisabled: value => { hostDisabled = value === true; },
     settle: async (ticks = 30) => { for (let i = 0; i < ticks; i++) await next(); },
     until: async (fn, ticks = 200) => { for (let i = 0; i < ticks && !fn(); i++) await next(); } };
@@ -290,13 +306,22 @@ test('the owner heartbeat continues after the extension is disabled', async t =>
   await f.settle();
   const heartbeat = f.intervals.find(entry => entry.ms === 15000);
   assert.ok(heartbeat, 'the unconditional owner heartbeat interval is registered');
+  assert.equal(f.clearedIntervals.includes(heartbeat.timer), false, 'activation leaves the heartbeat active');
   await f.commands.get('devinModelPicker.disable')();
+  assert.equal(f.clearedIntervals.includes(heartbeat.timer), false,
+    'disabling the extension must not clear the owner heartbeat');
   const before = f.calls.fetchRequests.filter(call => call.url.endsWith('/_runtime/owner')).length;
-  heartbeat.fn();
+  f.fireInterval(heartbeat.timer);
   await f.until(() => f.calls.fetchRequests.filter(call => call.url.endsWith('/_runtime/owner')).length > before);
   const renewal = f.calls.fetchRequests.filter(call => call.url.endsWith('/_runtime/owner')).at(-1);
   assert.equal(renewal.options.method, 'POST');
   assert.equal(renewal.options.headers.authorization, 'Bearer ' + 'c'.repeat(64));
   assert.equal(renewal.options.headers['x-dmp-owner'], String(process.pid));
   assert.equal(f.calls.spawn.length, 0, 'the heartbeat never spawns or recovers the backend');
+  await f.deactivate();
+  assert.equal(f.clearedIntervals.includes(heartbeat.timer), false,
+    'deactivate itself does not bypass subscription disposal');
+  f.context.subscriptions.forEach(subscription => subscription.dispose?.());
+  assert.ok(f.clearedIntervals.includes(heartbeat.timer),
+    'subscription disposal after deactivate clears the heartbeat');
 });
