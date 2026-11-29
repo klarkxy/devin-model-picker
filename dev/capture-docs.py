@@ -220,12 +220,15 @@ def main():
         page.wait_for_timeout(200)
         page.locator('.dmp-slot').first.click()
         page.wait_for_timeout(200)
-        page.locator('.dmp-card', has_text='Claude Opus 5.5 · Devin').first.click()
+        opus = page.locator('.dmp-card', has_text='Opus').first
+        opus.locator('.dmp-prov').click()
+        page.wait_for_selector('.dmp-pop', timeout=2000)
+        page.locator('.dmp-pop button', has_text='Devin').click()
         page.wait_for_timeout(200)
-        opus = page.locator('.dmp-card', has_text='Claude Opus 5.5 · Devin').first
+        opus = page.locator('.dmp-card', has_text='Opus').first
         opus.locator('.dmp-eff button:text-is("M")').click()
         page.wait_for_timeout(200)
-        opus = page.locator('.dmp-card', has_text='Claude Opus 5.5 · Devin').first
+        opus = page.locator('.dmp-card', has_text='Opus').first
         opus.locator('.dmp-sub .dmp-tog', has_text='Fast').click()
         page.wait_for_timeout(250)
         page.evaluate("document.activeElement?.blur();")

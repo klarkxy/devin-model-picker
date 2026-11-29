@@ -248,8 +248,9 @@ function toggleSwitches(family, cardState, disabled, onFlip) {
       if (!disabled) pill.title = '当前强度没有' + toggleLabel(key) + '版本';
     } else pill.addEventListener('click', event => {
       event.stopPropagation();
+      const previous = cardState.toggles;
       cardState.toggles = next;
-      onFlip(target);
+      if (onFlip(target) === false) cardState.toggles = previous;
     });
     row.appendChild(pill);
   }
@@ -344,9 +345,11 @@ function defaultVariant(family) {
   return family.variants.find(variant => !variant.disabled) || null;
 }
 
-// Fusion candidates → family cards. BYOK groups by candidate.familyKey;
-// native groups by the matching visibleModelConfigs familyUid (fallback
-// familyKey), effort name from that entry's familyMetadata.Effort.name.
+// Fusion candidates → merged model cards with per-provider families. BYOK
+// families are keyed by candidate.familyKey and use its modelId as the card
+// identity, exactly like single mode; native families use the matching
+// visibleModelConfigs familyUid (fallback familyKey), with effort names from
+// familyMetadata.Effort.name.
 function groupFusion(candidates, nativeIndex) {
   const cards = new Map();
   for (const candidate of candidates || []) {
@@ -365,48 +368,46 @@ function groupFusion(candidates, nativeIndex) {
       ? (candidate.effortOrder ?? (candidate.effort == null ? null : (EFFORT_ORDER[String(candidate.effort).toLowerCase()] ?? 1e9)))
       : (effortDim ? effortDim[1].order : (candidate.effortOrder ?? null));
     const toggles = Object.fromEntries(toggleDims.map(([key, val]) => [key, Number(val.order) || 0]));
-    // BYOK card identity (name/version/variant/prefKey) uses the pre-suffix
-    // naming basis so preference keys written by earlier versions resolve;
-    // familyLabel below still shows the effort-stripped series name.
+    const familyKeyParts = String(candidate.familyKey || '').split(':');
+    const byokModelId = ref.kind === 'byok' ? familyKeyParts.slice(2).join(':') : '';
     const nameBasis = ref.kind === 'byok'
-      ? (candidate.legacyFamilyLabel || candidate.familyLabel || candidate.label)
+      ? (byokModelId || stripEffortSuffix(candidate.legacyFamilyLabel || candidate.familyLabel || candidate.label, effort))
       : (nativeEntry?.familyLabel || candidate.familyLabel || candidate.label);
     const parsed = cardName(nameBasis);
+    const canonical = cardKey(parsed);
+    if (!cards.has(canonical)) cards.set(canonical, { ...parsed, cardKey: canonical, prefKey: canonical, families: new Map() });
+    const card = cards.get(canonical);
     const key = (ref.kind === 'byok' ? 'b:' : 'n:') + familyKey;
     const vendor = ref.kind === 'byok'
       ? vendorOf(undefined, { label: candidate.label, family: candidate.familyLabel })
       : vendorOf(nativeEntry || { label: candidate.label, familyLabel: candidate.familyLabel });
-    if (!cards.has(key)) cards.set(key, { ...parsed, cardKey: key, prefKey: cardKey(parsed), providerName: candidate.providerName,
-      vendor, variants: [], familyLabel: '', byok: ref.kind === 'byok',
-      providerId: ref.kind === 'byok' ? (candidate.familyKey || '').split(':')[1] || null : null,
-      modelId: ref.kind === 'byok' ? (candidate.familyKey || '').split(':')[2] || null : null });
-    const card = cards.get(key);
-    if (!card.familyLabel) {
+    if (!card.families.has(key)) {
+      card.families.set(key, { key, providerName: candidate.providerName || (ref.kind === 'byok' ? 'BYOK' : 'Devin'),
+        vendor, variants: [], familyLabel: '', byok: ref.kind === 'byok',
+        providerId: ref.kind === 'byok' ? familyKeyParts[1] || null : null,
+        modelId: ref.kind === 'byok' ? byokModelId || null : null,
+        free: false });
+    }
+    const family = card.families.get(key);
+    if (!family.familyLabel) {
       let base = (ref.kind === 'native' && nativeEntry?.familyLabel) || candidate.familyLabel || stripProvider(candidate.label || '');
       if (!nativeEntry?.familyLabel && !candidate.familyLabel && effort && base.endsWith(' ' + effort)) base = base.slice(0, -effort.length - 1);
-      card.familyLabel = base;
+      family.familyLabel = base;
     }
-    card.variants.push({ ref, uid: ref.uid, label: candidate.label, effort, effortOrder, toggles,
+    const free = nativeEntry?.modelCost?.type === 'free' || nativeEntry?.modelCost?.tier === 'free';
+    family.free = family.free || free;
+    family.variants.push({ ref, uid: ref.uid, label: candidate.label, effort, effortOrder, toggles,
       disabled: false, isDefault: ref.kind === 'byok' ? candidate.effort == null : nativeEntry?.isDefaultModelInFamily === true,
-      native: ref.kind === 'native', model: ref.kind === 'native' ? nativeEntry : undefined });
+      free, native: ref.kind === 'native', model: ref.kind === 'native' ? nativeEntry : undefined });
   }
   for (const card of cards.values()) {
-    card.variants.sort((a, b) => (a.effortOrder ?? 1e9) - (b.effortOrder ?? 1e9));
-    aggregateFamily(card);
+    card.families = [...card.families.values()];
+    for (const family of card.families) {
+      family.variants.sort((a, b) => (a.effortOrder ?? 1e9) - (b.effortOrder ?? 1e9));
+      aggregateFamily(family);
+    }
   }
   return [...cards.values()];
-}
-
-// A ref's underlying-model key used for the same-model rule: BYOK shares its
-// model-level familyKey across effort variants; native keys on the uid itself.
-function underlyingKey(ref, candidates) {
-  if (!ref) return '';
-  if (ref.kind === 'native') return 'native:' + ref.uid;
-  // Backend same-model rule: BYOK compares providerId+modelId — exactly what
-  // the candidate familyKey ('byok:<providerId>:<modelId>') encodes.
-  const found = [...(candidates?.leads || []), ...(candidates?.sidekicks || [])]
-    .find(item => item.ref.kind === 'byok' && item.ref.uid === ref.uid);
-  return found?.familyKey || 'byok:' + ref.uid;
 }
 
 // Prefill fusion slots from the current picker value. Returns
@@ -492,8 +493,8 @@ function acceptTriggerTextNode(node) {
 const TRIGGER_LABEL_DELAYS = [60, 300, 1000, 2500];
 
 // Card preferences: order/favorites/hidden/aliases keyed by the canonical
-// cardKey ('name|version|variant', lowercase). Three independent lists —
-// single tab, fusion lead slot, fusion sidekick slot.
+// cardKey ('name|version|variant', lowercase). One list is shared by the
+// single-model grid and both Fusion slots.
 function sanitizePrefs(raw) {
   const out = { order: [], favorites: [], hidden: [], aliases: {} };
   if (!raw || typeof raw !== 'object') return out;
@@ -511,21 +512,32 @@ function sanitizePrefs(raw) {
   return out;
 }
 
-// Legacy storage has only data.prefs (flat) → single. Missing fusion lists
-// start as a copy of single without its hidden keys.
-function prefSets(data) {
-  const single = sanitizePrefs(data?.prefs);
+// Current storage has one prefs object. Legacy per-slot fusion lists only
+// contribute their favorites (union) and aliases that the base object lacks;
+// ordering and hiding already belong to the shared list.
+function mergePrefs(data) {
+  const merged = sanitizePrefs(data?.prefs);
   const fusion = data?.fusionPrefs && typeof data.fusionPrefs === 'object' ? data.fusionPrefs : {};
-  const seed = () => ({ ...sanitizePrefs(single), hidden: [] });
-  return { single, lead: fusion.lead ? sanitizePrefs(fusion.lead) : seed(),
-    sidekick: fusion.sidekick ? sanitizePrefs(fusion.sidekick) : seed() };
+  for (const legacy of [fusion.lead, fusion.sidekick]) {
+    const prefs = sanitizePrefs(legacy);
+    for (const key of prefs.favorites) if (!merged.favorites.includes(key)) merged.favorites.push(key);
+    for (const [key, value] of Object.entries(prefs.aliases)) {
+      if (merged.aliases[key] === undefined) merged.aliases[key] = value;
+    }
+  }
+  return merged;
 }
 
 // Keys not yet in order go to the end, in the given order. Returns the same
 // array when nothing is new.
 function appendNewKeys(order, keys) {
   const seen = new Set(order);
-  const fresh = (keys || []).filter(key => !seen.has(key));
+  const fresh = [];
+  for (const key of keys || []) {
+    if (seen.has(key)) continue;
+    seen.add(key);
+    fresh.push(key);
+  }
   return fresh.length ? [...order, ...fresh] : order;
 }
 
@@ -697,10 +709,10 @@ const UNOFFICIAL_PAIR_HINT = '非官方配对：Fusion 的协作指令按官方�
 
 const exportsMap = { cardName, effortLabel, filterNorm, filterMatch, cardKey, baseLabel,
   vendorOf, VENDORS, groupCards, groupFusion, prefillFusion, defaultVariant,
-  underlyingKey, matchVariant, exactVariant, dimRoles, aggregateFamily, toggleLabel, stripProvider,
+  matchVariant, exactVariant, dimRoles, aggregateFamily, toggleLabel, stripProvider,
   stripEffortSuffix, fusionSlotText, clipboardStatus, pairingTag, fusionPairLabel,
   triggerSelectionUid, triggerPairText, acceptTriggerTextNode, TRIGGER_LABEL_DELAYS,
-  validDraft, pickFusionSlots, hidesCard, sanitizePrefs, prefSets, appendNewKeys, arrangeCards, applyCardDrop, dropModeFromRatio,
+  validDraft, pickFusionSlots, hidesCard, sanitizePrefs, mergePrefs, appendNewKeys, arrangeCards, applyCardDrop, dropModeFromRatio,
   moveCardKey, toggleKey, mergeSubsetOrder, viewMode, skipsPanelHotkeys, costTagFor, selectedVariant, priceInfo,
   IDLIKE, HIDDEN_DISPLAY, LS_KEY, API_BASE };
 if (typeof module === 'object' && module.exports) { module.exports = exportsMap; return; }
@@ -720,9 +732,14 @@ const CSS = `
  opacity:0;transform:scale(.97) translateY(4px);transition:opacity .12s ease,transform .12s ease}
 .dmp-panel.dmp-open{opacity:1;transform:none}
 .dmp-light{--dmp-bg:#ffffff;--dmp-fg:#1f2329;--dmp-muted:#6b7280;--dmp-border:#d7dbe0;
- --dmp-card:#f6f7f9;--dmp-card-hover:#eef0f3;--dmp-sel:#2563eb;--dmp-chip:#eceef1;--dmp-track:#e5e7eb}
+ --dmp-card:#f6f7f9;--dmp-card-hover:#eef0f3;--dmp-sel:#2563eb;--dmp-sk:#0d9488;--dmp-chip:#eceef1;--dmp-track:#e5e7eb}
 .dmp-dark{--dmp-bg:#1c1f24;--dmp-fg:#e7e9ec;--dmp-muted:#9aa0a8;--dmp-border:#34383f;
- --dmp-card:#24282e;--dmp-card-hover:#2b3036;--dmp-sel:#4f8cff;--dmp-chip:#2c3138;--dmp-track:#30343b}
+ --dmp-card:#24282e;--dmp-card-hover:#2b3036;--dmp-sel:#4f8cff;--dmp-sk:#2dd4bf;--dmp-chip:#2c3138;--dmp-track:#30343b}
+.dmp-panel ::-webkit-scrollbar{width:8px;height:8px}
+.dmp-panel ::-webkit-scrollbar-track{background:transparent}
+.dmp-panel ::-webkit-scrollbar-thumb{background:var(--dmp-border);border-radius:4px}
+.dmp-panel ::-webkit-scrollbar-thumb:hover{background:var(--dmp-muted)}
+.dmp-panel ::-webkit-scrollbar-button{display:none}
 .dmp-toolbar{display:flex;align-items:center;gap:8px;padding:10px 12px;border-bottom:1px solid var(--dmp-border)}
 .dmp-seg{display:flex;background:var(--dmp-track);border-radius:8px;padding:2px;gap:2px}
 .dmp-seg button{border:0;background:transparent;color:var(--dmp-muted);border-radius:6px;
@@ -733,19 +750,23 @@ const CSS = `
 .dmp-filter:focus{border-color:var(--dmp-sel)}
 .dmp-grid{padding:10px;display:grid;grid-template-columns:repeat(auto-fill,minmax(176px,1fr));
  gap:8px;overflow-y:auto;flex:1;min-height:0}
-.dmp-card{position:relative;display:flex;flex-direction:column;gap:6px;padding:9px 10px 8px;
+.dmp-card{--dmp-role:var(--dmp-sel);position:relative;display:flex;flex-direction:column;gap:6px;padding:9px 10px 8px;
  border-radius:10px;border:1px solid var(--dmp-border);background:var(--dmp-card);cursor:pointer}
 .dmp-card:hover{background:var(--dmp-card-hover)}
-.dmp-card.dmp-sel{border-color:var(--dmp-sel);box-shadow:0 0 0 1px var(--dmp-sel)}
+.dmp-card.dmp-sel{border-color:var(--dmp-role);box-shadow:0 0 0 1px var(--dmp-role)}
+.dmp-card.dmp-sel-sk{--dmp-role:var(--dmp-sk)}
 .dmp-card.dmp-off{opacity:.45;cursor:default}
 .dmp-top{display:flex;align-items:center;gap:5px;min-height:14px}
 .dmp-idx{font:10px/1 ui-monospace,Consolas,monospace;color:var(--dmp-muted);min-width:14px}
 .dmp-dot{width:7px;height:7px;border-radius:50%;flex:none}
-.dmp-free{font-size:9px;color:#16a34a;border:1px solid currentColor;border-radius:4px;padding:0 3px}
 .dmp-prov{margin-left:auto;font-size:9px;color:var(--dmp-muted);background:var(--dmp-chip);
  border-radius:5px;padding:1px 6px;cursor:pointer;max-width:88px;overflow:hidden;
  text-overflow:ellipsis;white-space:nowrap;border:1px solid transparent}
 .dmp-prov:hover{border-color:var(--dmp-border)}
+.dmp-prov-static{cursor:default}
+.dmp-prov-static:hover{border-color:transparent}
+.dmp-namerow{display:flex;align-items:baseline;gap:2px}
+.dmp-namerow .dmp-role{margin-left:auto}
 .dmp-name{font-weight:700;line-height:1.15;word-break:break-word}
 .dmp-ver{font-size:.62em;font-weight:600;color:var(--dmp-muted);vertical-align:super;margin-left:2px}
 .dmp-var{font-size:.68em;font-weight:500;color:var(--dmp-muted);margin-left:4px}
@@ -756,11 +777,8 @@ const CSS = `
 .dmp-pair{font-size:9px;border:1px solid currentColor;border-radius:4px;padding:0 3px;white-space:nowrap;flex:none}
 .dmp-pair-ok{color:#16a34a}
 .dmp-pair-warn{color:#d97706}
-.dmp-warn{flex:0 1 auto;min-width:0;max-width:46%;font-size:10px;color:#d97706;
- overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.dmp-role{font-size:9px;font-weight:600;color:var(--dmp-sel);background:var(--dmp-chip);
- border:1px solid var(--dmp-sel);border-radius:4px;padding:0 4px;white-space:nowrap}
-.dmp-role.dmp-role-sk{color:var(--dmp-fg);border-color:var(--dmp-border)}
+.dmp-role{font-size:9px;font-weight:600;color:var(--dmp-role);background:transparent;
+ border:1px solid var(--dmp-role);border-radius:4px;padding:0 4px;white-space:nowrap;flex:none}
 .dmp-price{font-size:10px;color:var(--dmp-muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .dmp-classic{flex:none;margin-left:auto;border:1px solid var(--dmp-border);border-radius:7px;background:transparent;
  color:var(--dmp-muted);font-size:11px;padding:4px 9px;cursor:pointer;white-space:nowrap}
@@ -775,7 +793,8 @@ const CSS = `
  color:var(--dmp-muted);font-size:10px;padding:2px 0;cursor:pointer;min-width:0;
  overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
 .dmp-eff button:hover{color:var(--dmp-fg);border-color:var(--dmp-muted)}
-.dmp-eff button.dmp-on{background:var(--dmp-sel);border-color:var(--dmp-sel);color:#fff}
+.dmp-eff button.dmp-on{background:var(--dmp-chip);border-color:var(--dmp-muted);color:var(--dmp-fg)}
+.dmp-card.dmp-sel .dmp-eff button.dmp-on{background:var(--dmp-role);border-color:var(--dmp-role);color:#fff}
 .dmp-eff button:disabled{opacity:.4;cursor:default}
 .dmp-togs{display:flex;gap:6px;flex:none;margin-left:auto}
 .dmp-tog{display:inline-flex;align-items:center;gap:4px;border:0;background:transparent;
@@ -784,7 +803,8 @@ const CSS = `
  background:var(--dmp-track);border:1px solid var(--dmp-border);box-sizing:border-box}
 .dmp-tog-knob{position:absolute;top:1px;left:1px;width:6px;height:6px;border-radius:50%;
  background:var(--dmp-muted)}
-.dmp-tog.dmp-on .dmp-tog-track{background:var(--dmp-sel);border-color:var(--dmp-sel)}
+.dmp-tog.dmp-on .dmp-tog-track{background:var(--dmp-muted);border-color:var(--dmp-muted)}
+.dmp-card.dmp-sel .dmp-tog.dmp-on .dmp-tog-track{background:var(--dmp-role);border-color:var(--dmp-role)}
 .dmp-tog.dmp-on .dmp-tog-knob{left:8px;background:#fff}
 .dmp-tog:disabled{opacity:.4;cursor:default}
 .dmp-foot{padding:7px 12px;border-top:1px solid var(--dmp-border);font-size:11px;
@@ -797,12 +817,15 @@ const CSS = `
 .dmp-pop button{display:block;width:100%;border:0;background:transparent;color:var(--dmp-fg);
  text-align:left;font-size:11px;padding:5px 8px;border-radius:6px;cursor:pointer}
 .dmp-pop button:hover{background:var(--dmp-card-hover)}
+.dmp-pop button.dmp-on{color:var(--dmp-sel);font-weight:600}
 .dmp-slots{display:flex;gap:6px;padding:8px 12px 0}
-.dmp-slot{flex:1;border:1px solid var(--dmp-border);border-radius:8px;background:var(--dmp-chip);
+.dmp-slot{--dmp-role:var(--dmp-sel);flex:1;border:1px solid var(--dmp-border);border-radius:8px;background:var(--dmp-chip);
  color:var(--dmp-muted);font-size:11px;padding:6px 9px;cursor:pointer;text-align:left;
- overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.dmp-slot.dmp-on{border-color:var(--dmp-sel);color:var(--dmp-fg)}
-.dmp-slot b{display:block;font-size:9px;font-weight:600;color:var(--dmp-muted);letter-spacing:.04em}
+ display:flex;align-items:center;gap:5px;min-width:0}
+.dmp-slot[data-slot="sidekick"]{--dmp-role:var(--dmp-sk)}
+.dmp-slot.dmp-on{border-color:var(--dmp-role);color:var(--dmp-fg)}
+.dmp-slot b{font-size:9px;font-weight:600;color:var(--dmp-role);letter-spacing:.04em;flex:none}
+.dmp-slot-text{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .dmp-apply{flex:none;margin-left:auto;border:0;border-radius:8px;background:var(--dmp-sel);color:#fff;
  font-size:12px;padding:6px 14px;cursor:pointer}
 .dmp-apply:disabled{opacity:.45;cursor:default}
@@ -821,6 +844,7 @@ const CSS = `
 .dmp-menu button:hover{background:var(--dmp-card-hover)}
 .dmp-menu button.dmp-danger{color:#ef4444}
 .dmp-status{font-size:11px;color:var(--dmp-muted)}
+.dmp-status-err{color:#ef4444}
 .dmp-btn{white-space:nowrap;flex:none;border:0;border-radius:7px;background:var(--dmp-sel);color:#fff;font-size:12px;
  padding:6px 12px;cursor:pointer}
 .dmp-btn:disabled{opacity:.45;cursor:default}
@@ -889,11 +913,13 @@ function el(tag, className, text) {
 
 const isFreeTag = (tag, free) => free === true || /free|免费/i.test(tag.label);
 
-// One quiet chip in the card's top row — the label is Devin's own tag text;
-// the tooltip explains the source when the tag carries none of its own.
+// One quiet chip in the card's top row — the label is Devin's own tag text,
+// except free tags are localized; the tooltip explains the source when the
+// tag carries none of its own.
 function appendCostTag(node, tag, free) {
-  const chip = el('span', 'dmp-cost' + (isFreeTag(tag, free) ? ' dmp-tagfree' : ''), tag.label);
-  chip.title = tag.tooltip || 'Devin 原生计费标签';
+  const chip = el('span', 'dmp-cost' + (isFreeTag(tag, free) ? ' dmp-tagfree' : ''),
+    isFreeTag(tag, free) ? '免费' : tag.label);
+  chip.title = tag.tooltip || tag.label || 'Devin 原生计费标签';
   node.appendChild(chip);
 }
 
@@ -978,24 +1004,21 @@ function saveDraft() {
   } catch {}
 }
 
-// Card preferences (order/favorites/hidden/aliases) live in the same LS object
-// as three independent lists: single, fusion lead, fusion sidekick.
+// Card preferences (order/favorites/hidden/aliases) live in one shared list;
+// saving migrates legacy per-slot fusion lists away.
 function loadPrefs() {
-  try { return prefSets(JSON.parse(localStorage.getItem(LS_KEY) || '{}')); } catch { return prefSets(null); }
+  try { return mergePrefs(JSON.parse(localStorage.getItem(LS_KEY) || '{}')); } catch { return mergePrefs(null); }
 }
 function savePrefs() {
   try {
     const data = JSON.parse(localStorage.getItem(LS_KEY) || '{}');
-    const sets = panelState?.prefSets || prefSets(null);
-    data.prefs = sets.single;
-    data.fusionPrefs = { lead: sets.lead, sidekick: sets.sidekick };
+    data.prefs = panelState?.prefs || mergePrefs(null);
+    delete data.fusionPrefs;
     localStorage.setItem(LS_KEY, JSON.stringify(data));
   } catch {}
 }
-// The list the current mode edits: the active fusion slot's list in fusion
-// mode, the single list everywhere else.
 function activePrefs() {
-  return panelState?.prefSets?.[panelState.mode === 'fusion' ? panelState.activeSlot : 'single'];
+  return panelState?.prefs || mergePrefs(null);
 }
 function prefAlias(key) { return activePrefs()?.aliases?.[key] || null; }
 
@@ -1297,7 +1320,7 @@ const fmtLabel = format => FMT_LABEL[format] || format || '';
 
 function devinCards() {
   const models = panelState?.located?.host?.visibleModelConfigs || [];
-  const hidden = new Set(panelState?.prefSets?.single?.hidden || []);
+  const hidden = new Set(panelState?.prefs?.hidden || []);
   const cards = groupCards(models, lastState)
     .map(card => ({ ...card, families: card.families.filter(family => !family.byok) }))
     .filter(card => card.families.length);
@@ -1628,37 +1651,40 @@ function renderDevinDetail(box, devins) {
   renderModelList(box, items, {
     toggle(item) {
       item.on = !item.on;
-      const hidden = panelState.prefSets.single.hidden;
-      panelState.prefSets.single.hidden = item.on
+      const hidden = panelState.prefs.hidden;
+      panelState.prefs.hidden = item.on
         ? hidden.filter(key => key !== item.key)
         : [...new Set([...hidden, item.key])];
       savePrefs();
       renderProviders();
     },
     bulk(keys, show) {
-      const set = new Set(panelState.prefSets.single.hidden);
+      const set = new Set(panelState.prefs.hidden);
       for (const key of keys) { if (show) set.delete(key); else set.add(key); }
-      panelState.prefSets.single.hidden = [...set];
+      panelState.prefs.hidden = [...set];
       savePrefs();
       renderProviders();
     },
   });
 }
 
-function chooseFamily(card, located) {
-  const saved = savedProviders();
-  const wanted = saved[card.cardKey];
-  const index = card.families.findIndex(family => family.providerName === wanted);
-  return card.families[index >= 0 ? index : 0];
+// Shared provider display: a held/live uid wins, then the saved provider,
+// then the first family in candidate order.
+function displayFamily(card, heldUids) {
+  const held = new Set((heldUids || []).filter(Boolean));
+  const live = (card.families || []).find(family => family.variants.some(variant => held.has(variant.uid)));
+  if (live) return live;
+  const wanted = savedProviders()[card.cardKey];
+  return card.families.find(family => family.providerName === wanted) || card.families[0];
 }
 
 // Per-card local state: which effort + toggles the card would select. The
-// current family mirrors the live variant; others start from their default.
-function cardStateFor(card, family) {
-  const key = card.cardKey + '|' + (family.providerName || '');
+// scope is part of the key so single-model memory never fights Fusion memory.
+function cardStateFor(card, family, scope, heldUids) {
+  const key = scope + '|' + card.cardKey + '|' + (family.providerName || '');
   if (!panelState.cardStates.has(key)) {
-    const value = panelState.value;
-    const live = family.variants.find(variant => variant.uid === value);
+    const held = new Set((heldUids || []).filter(Boolean));
+    const live = family.variants.find(variant => held.has(variant.uid));
     const def = live || defaultVariant(family);
     panelState.cardStates.set(key, {
       effortOrder: def?.effortOrder ?? family.cells[0]?.order ?? null,
@@ -1668,30 +1694,106 @@ function cardStateFor(card, family) {
   return panelState.cardStates.get(key);
 }
 
-function buildCard(card, index, located) {
-  const family = chooseFamily(card, located);
+function flashStatus(text) {
+  if (!panelState) return;
+  panelState.status = text;
+  panelState.statusError = false;
+  renderFoot();
+  setTimeout(() => {
+    if (panelState && panelState.status === text) {
+      panelState.status = '';
+      panelState.statusError = false;
+      renderFoot();
+    }
+  }, 2000);
+}
+
+const sameRef = (ref, variant) => !!(ref && variant?.ref && ref.kind === variant.ref.kind && ref.uid === variant.ref.uid);
+const cardHasRef = (card, ref) => !!ref && (card.families || []).some(family =>
+  family.variants.some(variant => sameRef(ref, variant)));
+
+// One renderer for both grids. `mode` only changes how a variant is picked,
+// which refs are held, and what occupancy means.
+function buildUnifiedCard(card, index, located, state, mode) {
+  const fusion = mode === 'fusion';
+  const slots = panelState.fusionSlots || {};
+  const heldRefs = fusion ? [slots.lead, slots.sidekick].filter(Boolean) : [];
+  const heldUids = fusion ? heldRefs.map(ref => ref.uid) : [panelState.value];
+  const family = displayFamily(card, heldUids);
+  const scope = fusion ? 'fusion' : 'single';
+  const cardState = cardStateFor(card, family, scope, heldUids);
   const node = el('div', 'dmp-card');
   node.setAttribute('data-dmp-key', card.cardKey);
-  const value = panelState.value;
-  const allUids = card.families.flatMap(item => item.variants.map(variant => variant.uid));
-  const selected = allUids.includes(value);
+
+  const leadHeld = fusion && cardHasRef(card, slots.lead);
+  const sideHeld = fusion && cardHasRef(card, slots.sidekick);
+  const selected = fusion ? leadHeld || sideHeld
+    : card.families.some(item => item.variants.some(variant => variant.uid === panelState.value));
   if (selected) node.classList.add('dmp-sel');
-  const enabledVariants = family.variants.filter(variant => !variant.disabled);
-  const cardDisabled = enabledVariants.length === 0;
-  if (cardDisabled) { node.classList.add('dmp-off'); node.title = family.variants[0]?.disabledReason || ''; }
-  const live = family.variants.find(variant => variant.uid === value);
-  const cardState = cardStateFor(card, family);
+  if (fusion && sideHeld && !leadHeld) node.classList.add('dmp-sel-sk');
+
+  const other = fusion ? (panelState.activeSlot === 'lead' ? slots.sidekick : slots.lead) : null;
+  const occupied = fusion && cardHasRef(card, other);
+  if (occupied) node.classList.add('dmp-held');
+  const occupiedStatus = () => flashStatus(panelState.activeSlot === 'lead' ? '该模型已用作辅助模型' : '该模型已用作主模型');
+
+  const allVariants = card.families.flatMap(item => item.variants);
+  const cardDisabled = !fusion && allVariants.length > 0 && allVariants.every(variant => variant.disabled);
+  if (cardDisabled) { node.classList.add('dmp-off'); node.title = allVariants[0]?.disabledReason || ''; }
+
+  const refInFamily = ref => family.variants.find(variant => sameRef(ref, variant));
+  const live = fusion
+    ? (refInFamily(slots[panelState.activeSlot]) || refInFamily(slots.lead) || refInFamily(slots.sidekick) || null)
+    : family.variants.find(variant => variant.uid === panelState.value) || null;
   if (live) {
     // The current family mirrors the live variant's effort + toggles.
     cardState.effortOrder = live.effortOrder ?? cardState.effortOrder;
     for (const key of family.toggles || []) cardState.toggles[key] = live.toggles?.[key] ?? 0;
   }
-
   // Native billing tag for the variant the card would pick — the host's own
   // getCostTag word, shown instead of the generic free badge.
   const costVariant = selectedVariant(family, cardState, live);
   const costTag = costVariant?.native === true ? costTagFor(located, costVariant.model) : null;
   const price = costVariant?.native === true ? priceInfo(costVariant.model) : null;
+
+  const fill = variant => {
+    if (!variant) return;
+    slots[panelState.activeSlot] = { kind: variant.ref.kind, uid: variant.ref.uid };
+    if (panelState.activeSlot === 'lead' && !slots.sidekick) panelState.activeSlot = 'sidekick';
+    saveDraft();
+    rerenderGrid();
+  };
+  // A slot already holding this card follows the switch.
+  const moveHeldSlots = target => {
+    if (!target) return false;
+    let moved = false;
+    for (const slot of ['lead', 'sidekick']) {
+      if (cardHasRef(card, slots[slot])) {
+        slots[slot] = { kind: target.ref.kind, uid: target.ref.uid };
+        moved = true;
+      }
+    }
+    if (moved) saveDraft();
+    return moved;
+  };
+
+  const switchProvider = nextFamily => {
+    saveProvider(card.cardKey, nextFamily.providerName);
+    const wanted = { effortOrder: cardState.effortOrder, toggles: { ...cardState.toggles } };
+    const target = matchVariant(nextFamily, wanted.effortOrder, wanted.toggles) || defaultVariant(nextFamily);
+    const inUse = fusion ? leadHeld || sideHeld : selected;
+    if (inUse && target) {
+      if (!fusion) { selectModel(target.uid); return; }
+      moveHeldSlots(target);
+    }
+    rerenderGrid();
+  };
+
+  const multiProvider = card.families.length > 1;
+  const chip = multiProvider
+    ? el('button', 'dmp-prov', (family.providerName || 'Devin') + ' ▾')
+    : el('span', 'dmp-prov dmp-prov-static', family.providerName || 'Devin');
+  chip.title = multiProvider ? '点击切换供应商' : '';
 
   const top = el('div', 'dmp-top');
   top.appendChild(el('span', 'dmp-idx', String(index + 1).padStart(2, '0')));
@@ -1701,17 +1803,16 @@ function buildCard(card, index, located) {
   // A priced card hides the relative/multiplier chip — the price line below
   // replaces it; a free tag still shows.
   if (costTag && (!price || isFreeTag(costTag, costVariant.free))) appendCostTag(top, costTag, costVariant.free);
-  else if (!costTag && family.free) top.appendChild(el('span', 'dmp-free', '免费'));
+  else if (!costTag && family.free) top.appendChild(el('span', 'dmp-cost dmp-tagfree', '免费'));
   if (card.favorite) top.appendChild(el('span', 'dmp-star', '★'));
-  const chip = el('button', 'dmp-prov', family.providerName || 'Devin');
-  chip.title = card.families.length > 1 ? '点击切换供应商' : '';
   top.appendChild(chip);
   node.appendChild(top);
 
   const displayName = prefAlias(card.prefKey) || card.name;
-  const nameRow = el('div');
+  const nameRow = el('div', 'dmp-namerow');
   const nameSize = displayName.length <= 6 ? 22 : displayName.length <= 8 ? 19 : 16;
-  if (panelState.editing === card.prefKey) renameField(card, nameRow);
+  const editing = panelState.editing === card.prefKey;
+  if (editing) renameField(card, nameRow);
   else {
     const nameEl = el('span', 'dmp-name', displayName);
     nameEl.style.fontSize = nameSize + 'px';
@@ -1719,12 +1820,37 @@ function buildCard(card, index, located) {
     if (card.version) nameRow.appendChild(el('span', 'dmp-ver', card.version));
     if (card.variant) nameRow.appendChild(el('span', 'dmp-var', card.variant));
   }
+  if (!editing && fusion) {
+    let roleTag = null;
+    if (leadHeld) roleTag = el('span', 'dmp-role', '主模型');
+    else if (sideHeld) roleTag = el('span', 'dmp-role', '辅助模型');
+    if (roleTag) nameRow.appendChild(roleTag);
+    // 官方 tag: only meaningful while filling the sidekick slot against a
+    // native lead. The displayed variant (same one the cost tag prices) decides.
+    if (panelState.activeSlot === 'sidekick' && !occupied && costVariant?.ref) {
+      const cand = (state?.fusionCandidates?.sidekicks || []).find(item =>
+        item.ref.kind === costVariant.ref.kind && item.ref.uid === costVariant.ref.uid);
+      const pair = pairingTag(slots.lead, cand);
+      if (pair === 'official') {
+        const tag = el('span', 'dmp-pair dmp-pair-ok', '官方');
+        tag.title = '官方 Fusion 配对';
+        if (!roleTag) tag.style.marginLeft = 'auto';
+        nameRow.appendChild(tag);
+      }
+    }
+  }
   node.appendChild(nameRow);
 
   const sub = el('div', 'dmp-sub');
-  sub.appendChild(el('span', 'dmp-sub-txt', (family.familyLabel || card.name) + ' · ' + (family.providerName || 'Devin')));
+  sub.appendChild(el('span', 'dmp-sub-txt', family.familyLabel || card.name));
   if ((family.toggles || []).length) sub.appendChild(toggleSwitches(family, cardState, cardDisabled, target => {
-    if (live && target) selectModel(target.uid); else rerenderGrid();
+    if (occupied) { occupiedStatus(); return false; }
+    if (fusion) {
+      moveHeldSlots(target);
+      rerenderGrid();
+    } else if (live && target) selectModel(target.uid);
+    else rerenderGrid();
+    return true;
   }));
   node.appendChild(sub);
   if (price) {
@@ -1741,27 +1867,30 @@ function buildCard(card, index, located) {
       if (active) btn.classList.add('dmp-on');
       btn.addEventListener('click', event => {
         event.stopPropagation();
+        if (occupied) { occupiedStatus(); return; }
         cardState.effortOrder = cell.order;
         const target = matchVariant(family, cell.order, cardState.toggles);
-        if (target) selectModel(target.uid);
+        if (fusion) fill(target);
+        else if (target) selectModel(target.uid);
       });
       eff.appendChild(btn);
     }
     node.appendChild(eff);
   }
 
-  if (card.families.length > 1) {
+  if (multiProvider) {
     chip.addEventListener('click', event => {
       event.stopPropagation();
+      if (occupied) { occupiedStatus(); return; }
       for (const old of node.querySelectorAll('.dmp-pop')) old.remove();
       const pop = el('div', 'dmp-pop');
       for (const fam of card.families) {
-        const item = el('button', '', fam.providerName || 'Devin');
+        const item = el('button', fam === family ? 'dmp-on' : '', fam.providerName || 'Devin');
         item.addEventListener('click', event2 => {
           event2.stopPropagation();
-          saveProvider(card.cardKey, fam.providerName);
           pop.remove();
-          rerenderGrid();
+          if (occupied) { occupiedStatus(); return; }
+          switchProvider(fam);
         });
         pop.appendChild(item);
       }
@@ -1772,143 +1901,26 @@ function buildCard(card, index, located) {
       document.addEventListener('pointerdown', dismiss, true);
     });
   }
-  const resolveUid = () => {
-    const order = cardState.effortOrder ?? defaultVariant(family)?.effortOrder ?? null;
-    const target = (order != null ? matchVariant(family, order, cardState.toggles) : null) || defaultVariant(family);
-    return target?.uid || null;
-  };
-  if (!cardDisabled) {
-    node.addEventListener('click', () => {
-      if (panelState?.suppressClick || panelState?.editing === card.prefKey) return;
-      const order = cardState.effortOrder ?? defaultVariant(family)?.effortOrder ?? null;
-      const target = (order != null ? matchVariant(family, order, cardState.toggles) : null) || defaultVariant(family);
-      if (target && !target.disabled) selectModel(target.uid);
-    });
-  }
-  wireCardChrome(node, card, index, resolveUid);
-  return node;
-}
 
-function buildFusionCard(card, index, located, state) {
-  const node = el('div', 'dmp-card');
-  node.setAttribute('data-dmp-key', card.cardKey);
-  const slots = panelState.fusionSlots;
-  const other = panelState.activeSlot === 'lead' ? slots.sidekick : slots.lead;
-  const otherKey = underlyingKey(other, state?.fusionCandidates);
-  const cardKeys = card.variants.map(variant => underlyingKey(variant.ref, state?.fusionCandidates));
-  const blocked = other && cardKeys.includes(otherKey);
-  const selectedRefs = [slots.lead, slots.sidekick].filter(Boolean).map(ref => ref.kind + ':' + ref.uid);
-  if (blocked) { node.classList.add('dmp-off'); node.title = '两个槽位不能使用同一模型'; }
-
-  const fkey = card.cardKey;
-  if (!panelState.cardStates.has(fkey)) {
-    const pre = card.variants.find(variant => selectedRefs.includes(variant.ref.kind + ':' + variant.ref.uid)) || defaultVariant(card);
-    panelState.cardStates.set(fkey, {
-      effortOrder: pre?.effortOrder ?? card.cells[0]?.order ?? null,
-      toggles: Object.fromEntries((card.toggles || []).map(tk => [tk, pre?.toggles?.[tk] ?? 0])),
-    });
-  }
-  const cardState = panelState.cardStates.get(fkey);
-  const held = card.variants.find(variant => selectedRefs.includes(variant.ref.kind + ':' + variant.ref.uid));
-  if (held) {
-    cardState.effortOrder = held.effortOrder ?? cardState.effortOrder;
-    for (const key of card.toggles || []) cardState.toggles[key] = held.toggles?.[key] ?? 0;
-  }
-  const costVariant = selectedVariant(card, cardState, held);
-  const costTag = costVariant?.native === true ? costTagFor(located, costVariant.model) : null;
-  const price = costVariant?.native === true ? priceInfo(costVariant.model) : null;
-
-  const isLead = slots.lead && card.variants.some(variant => variant.ref.kind === slots.lead.kind && variant.ref.uid === slots.lead.uid);
-  const isSidekick = slots.sidekick && card.variants.some(variant => variant.ref.kind === slots.sidekick.kind && variant.ref.uid === slots.sidekick.uid);
-  const top = el('div', 'dmp-top');
-  top.appendChild(el('span', 'dmp-idx', String(index + 1).padStart(2, '0')));
-  const dot = el('span', 'dmp-dot');
-  dot.style.background = VENDORS[card.vendor] || VENDORS.other;
-  top.appendChild(dot);
-  if (costTag && (!price || isFreeTag(costTag, costVariant.free))) appendCostTag(top, costTag, costVariant.free);
-  if (isLead) top.appendChild(el('span', 'dmp-role', '主模型'));
-  else if (isSidekick) top.appendChild(el('span', 'dmp-role dmp-role-sk', '辅助'));
-  if (card.favorite) top.appendChild(el('span', 'dmp-star', '★'));
-  // 官方/非官方 tag: only meaningful while filling the sidekick slot against a
-  // native lead. The displayed variant (same one the cost tag prices) decides.
-  if (panelState.activeSlot === 'sidekick' && !blocked && costVariant?.ref) {
-    const cand = (state?.fusionCandidates?.sidekicks || []).find(item =>
-      item.ref.kind === costVariant.ref.kind && item.ref.uid === costVariant.ref.uid);
-    const pair = pairingTag(slots.lead, cand);
-    if (pair) {
-      const tag = el('span', 'dmp-pair ' + (pair === 'official' ? 'dmp-pair-ok' : 'dmp-pair-warn'),
-        pair === 'official' ? '官方' : '非官方');
-      tag.title = pair === 'official' ? '官方 Fusion 配对' : UNOFFICIAL_PAIR_HINT;
-      top.appendChild(tag);
-    }
-  }
-  top.appendChild(el('span', 'dmp-prov', card.providerName || 'Devin'));
-  node.appendChild(top);
-  const displayName = prefAlias(card.prefKey) || card.name;
-  const nameRow = el('div');
-  const nameSize = displayName.length <= 6 ? 22 : displayName.length <= 8 ? 19 : 16;
-  if (panelState.editing === card.prefKey) renameField(card, nameRow);
-  else {
-    const nameEl = el('span', 'dmp-name', displayName);
-    nameEl.style.fontSize = nameSize + 'px';
-    nameRow.appendChild(nameEl);
-    if (card.version) nameRow.appendChild(el('span', 'dmp-ver', card.version));
-    if (card.variant) nameRow.appendChild(el('span', 'dmp-var', card.variant));
-  }
-  node.appendChild(nameRow);
-  const sub = el('div', 'dmp-sub');
-  sub.appendChild(el('span', 'dmp-sub-txt', (card.familyLabel || card.name) + ' · ' + (card.providerName || 'Devin')));
-  node.appendChild(sub);
-  if (price) {
-    const priceRow = el('div', 'dmp-price', price.text);
-    priceRow.title = price.title;
-    node.appendChild(priceRow);
-  }
-
-  const fill = variant => {
-    if (!variant || blocked) return;
-    slots[panelState.activeSlot] = variant.ref;
-    if (panelState.activeSlot === 'lead' && !slots.sidekick) panelState.activeSlot = 'sidekick';
-    saveDraft();
-    rerenderGrid();
-  };
-  if ((card.toggles || []).length) sub.appendChild(toggleSwitches(card, cardState, blocked, target => {
-    // A slot already holding this card follows the switch.
-    for (const slot of ['lead', 'sidekick']) {
-      if (target && slots[slot] && card.variants.some(variant => variant.ref.kind === slots[slot].kind && variant.ref.uid === slots[slot].uid)) slots[slot] = target.ref;
-    }
-    saveDraft();
-    rerenderGrid();
-  }));
-  if (card.cells.length) {
-    const eff = el('div', 'dmp-eff');
-    for (const cell of card.cells) {
-      const btn = el('button', '', cell.label || '?');
-      if (cardState.effortOrder === cell.order) btn.classList.add('dmp-on');
-      if (blocked) btn.disabled = true;
-      else btn.addEventListener('click', event => {
-        event.stopPropagation();
-        cardState.effortOrder = cell.order;
-        fill(matchVariant(card, cell.order, cardState.toggles));
-      });
-      eff.appendChild(btn);
-    }
-    node.appendChild(eff);
-  }
-  if (!blocked) node.addEventListener('click', () => {
+  const chooseVariant = () => (cardState.effortOrder != null
+    ? matchVariant(family, cardState.effortOrder, cardState.toggles) : null) || defaultVariant(family);
+  const resolveUid = () => chooseVariant()?.uid || null;
+  node.addEventListener('click', () => {
     if (panelState?.suppressClick || panelState?.editing === card.prefKey) return;
-    fill((cardState.effortOrder != null ? matchVariant(card, cardState.effortOrder, cardState.toggles) : null) || defaultVariant(card));
+    if (cardDisabled) return;
+    if (occupied) { occupiedStatus(); return; }
+    const target = chooseVariant();
+    if (!target || target.disabled) return;
+    if (fusion) fill(target);
+    else selectModel(target.uid);
   });
-  if (selectedRefs.length && card.variants.some(variant => selectedRefs.includes(variant.ref.kind + ':' + variant.ref.uid))) {
-    node.classList.add('dmp-sel');
-  }
-  wireCardChrome(node, card, index, () =>
-    (matchVariant(card, cardState.effortOrder ?? null, cardState.toggles) || defaultVariant(card))?.ref?.uid || null);
+  wireCardChrome(node, card, index, resolveUid);
   return node;
 }
 
 function slotChip(slot, label) {
   const chip = el('button', 'dmp-slot' + (panelState.activeSlot === slot ? ' dmp-on' : ''));
+  chip.setAttribute('data-slot', slot);
   chip.appendChild(el('b', '', label));
   const ref = panelState.fusionSlots[slot];
   let text = '未选择';
@@ -1940,9 +1952,51 @@ function slotChip(slot, label) {
     text = [fusionSlotText(cand, ref), ...activeToggles].filter(Boolean).join(' ') || ref.uid;
     chip.title = cand?.label || ref.uid;
   }
-  chip.appendChild(el('span', '', text));
+  chip.appendChild(el('span', 'dmp-slot-text', text));
+  const slots = panelState.fusionSlots;
+  if (slot === 'sidekick' && slots.lead && slots.sidekick) {
+    const sideCand = (lastState?.fusionCandidates?.sidekicks || []).find(item =>
+      item.ref.kind === slots.sidekick.kind && item.ref.uid === slots.sidekick.uid);
+    const pair = pairingTag(slots.lead, sideCand);
+    if (pair) {
+      const tag = el('span', 'dmp-pair ' + (pair === 'official' ? 'dmp-pair-ok' : 'dmp-pair-warn'),
+        pair === 'official' ? '官方' : '非官方');
+      tag.title = pair === 'official' ? '官方 Fusion 配对' : UNOFFICIAL_PAIR_HINT;
+      chip.appendChild(tag);
+    }
+  }
   chip.addEventListener('click', () => { panelState.activeSlot = slot; rerenderGrid(); });
   return chip;
+}
+
+function fusionApplyButton() {
+  const slots = panelState.fusionSlots;
+  const apply = el('button', 'dmp-apply', '使用此组合');
+  apply.disabled = !(slots.lead && slots.sidekick);
+  apply.addEventListener('click', async () => {
+    panelState.status = '';
+    panelState.statusError = false;
+    renderFoot();
+    apply.disabled = true;
+    saveDraft();
+    const fail = message => {
+      panelState.status = message;
+      panelState.statusError = true;
+      apply.disabled = false;
+      renderFoot();
+    };
+    try {
+      const result = await postFusion({ lead: slots.lead, sidekick: slots.sidekick,
+        currentUid: panelState.value });
+      if (result.error === 'same_model') { fail('两个槽位不能使用同一模型'); return; }
+      if (result.error === 'invalid_ref') { fail('所选模型不可用'); return; }
+      if (result.uid) { selectModel(result.uid); return; }
+      fail('本地服务错误');
+    } catch {
+      fail('本地服务未就绪');
+    }
+  });
+  return apply;
 }
 
 function rerenderGrid() {
@@ -1959,46 +2013,45 @@ function rerenderGrid() {
   while (grid.firstChild) grid.removeChild(grid.firstChild);
   const { located, mode } = panelState;
   const models = located.host.visibleModelConfigs || [];
-  // Every newly added model goes to the end of all three lists.
-  const sets = panelState.prefSets;
-  const syncOrder = (set, cards) => {
-    const next = appendNewKeys(set.order, cards.map(card => card.prefKey));
-    if (next === set.order) return false;
-    set.order = next;
-    return true;
-  };
+  const prefs = activePrefs();
   const singleCards = groupCards(models, lastState);
-  let changed = syncOrder(sets.single, singleCards);
+  // Every newly added model goes to the end of the shared list.
+  const orderKeys = singleCards.map(card => card.prefKey);
   let fusionCards = null;
   if (lastState) {
     const nativeIndex = new Map(models.map(model => [model.modelUid, model]));
     fusionCards = { lead: groupFusion(lastState.fusionCandidates?.leads || [], nativeIndex),
       sidekick: groupFusion(lastState.fusionCandidates?.sidekicks || [], nativeIndex) };
-    if (syncOrder(sets.lead, fusionCards.lead)) changed = true;
-    if (syncOrder(sets.sidekick, fusionCards.sidekick)) changed = true;
+    orderKeys.push(...fusionCards.lead.map(card => card.prefKey), ...fusionCards.sidekick.map(card => card.prefKey));
   }
-  if (changed) savePrefs();
+  const nextOrder = appendNewKeys(prefs.order, orderKeys);
+  if (nextOrder !== prefs.order) { prefs.order = nextOrder; savePrefs(); }
+
+  const hiddenSet = new Set(prefs.hidden);
+  // Merged hide semantics: a card is hidden only when its key is in prefs.hidden
+  // AND no enabled BYOK family keeps it alive; the provider chip then offers
+  // only the visible families.
+  const visibleShape = card => ({ ...card,
+    families: card.families.filter(family => family.byok || !hiddenSet.has(card.prefKey)) });
+  const searchFields = card => [card.name, prefAlias(card.prefKey), card.version, card.variant, card.cardKey, card.prefKey,
+    ...card.families.flatMap(family => [family.providerName, family.familyLabel,
+      ...family.variants.map(variant => variant.uid + ' ' + (variant.label || ''))])];
+
   if (mode === 'fusion') {
     const slotRowEl = panel.querySelector('.dmp-slots');
-    if (slotRowEl) slotRowEl.replaceChildren(slotChip('lead', '主模型'), slotChip('sidekick', '辅助模型'));
-    const oldApply = panel.querySelector('.dmp-apply'); if (oldApply) oldApply.remove();
-    const oldErr = panel.querySelector('.dmp-err'); if (oldErr) oldErr.remove();
+    if (slotRowEl) slotRowEl.replaceChildren(slotChip('lead', '主模型'), slotChip('sidekick', '辅助模型'), fusionApplyButton());
     if (!lastState) { grid.appendChild(el('div', 'dmp-empty', '本地服务未就绪')); renderFoot(); return; }
     const cards = panelState.activeSlot === 'lead' ? fusionCards.lead : fusionCards.sidekick;
-    // The 供应商 tab writes hides into single.hidden; fusion grids honor them
-    // too (BYOK cards are unaffected — their visibility is the provider's own
-    // switch). Merged here, never persisted: order/favorites/aliases stay on
-    // the slot prefs.
-    const prefs = activePrefs();
-    const all = arrangeCards(cards, { ...prefs, hidden: [...prefs.hidden, ...sets.single.hidden] }, true);
+    const all = arrangeCards(cards, prefs, true);
     panelState.fullKeys = all.map(card => card.prefKey);
     const arranged = all.filter(card => !card.hidden);
     const rendered = [];
     let shown = 0;
     arranged.forEach(card => {
-      if (!filterMatch(panelState.filter, [card.name, prefAlias(card.prefKey), card.variant, card.providerName, card.cardKey])) return;
-      rendered.push(card);
-      grid.appendChild(buildFusionCard(card, shown++, located, lastState));
+      const render = visibleShape(card);
+      if (!render.families.length || !filterMatch(panelState.filter, searchFields(render))) return;
+      rendered.push(render);
+      grid.appendChild(buildUnifiedCard(render, shown++, located, lastState, 'fusion'));
     });
     panelState.visibleCards = rendered;
     if (!shown) grid.appendChild(el('div', 'dmp-empty',
@@ -2007,26 +2060,18 @@ function rerenderGrid() {
     renderFoot();
     return;
   }
-  const oldApply = panel.querySelector('.dmp-apply'); if (oldApply) oldApply.remove();
-  const oldErr = panel.querySelector('.dmp-err'); if (oldErr) oldErr.remove();
+
   const cards = singleCards;
-  // Merged hide semantics: a card is hidden only when its key is in prefs.hidden
-  // AND no enabled BYOK family keeps it alive; the provider chip then offers
-  // only the visible families.
-  const hiddenSet = new Set(activePrefs().hidden);
-  const all = arrangeCards(cards, activePrefs(), true);
+  const all = arrangeCards(cards, prefs, true);
   panelState.fullKeys = all.map(card => card.prefKey);
   const arranged = all.filter(card => !card.hidden);
   const rendered = [];
   let shown = 0;
   arranged.forEach(card => {
-    const hay = [card.name, prefAlias(card.prefKey), card.version, card.variant, card.cardKey,
-      ...card.families.flatMap(family => [family.providerName, ...family.variants.map(variant => variant.uid + ' ' + variant.label)])];
-    if (!filterMatch(panelState.filter, hay)) return;
-    rendered.push(card);
-    const render = card.hidden ? card
-      : { ...card, families: card.families.filter(family => family.byok || !hiddenSet.has(card.prefKey)) };
-    grid.appendChild(buildCard(render, shown++, located));
+    const render = visibleShape(card);
+    if (!render.families.length || !filterMatch(panelState.filter, searchFields(render))) return;
+    rendered.push(render);
+    grid.appendChild(buildUnifiedCard(render, shown++, located, lastState, 'single'));
   });
   panelState.visibleCards = rendered;
   if (!shown) grid.appendChild(el('div', 'dmp-empty', '没有匹配的模型'));
@@ -2035,59 +2080,19 @@ function rerenderGrid() {
 }
 
 function defaultFootHint(mode) {
-  if (mode === 'fusion') return '选择主模型与辅助模型后点击右侧按钮启用 · 右键可排序/收藏';
+  if (mode === 'fusion') return '先选主模型，再选辅助模型 · 拖拽排序 · 右键管理';
   if (mode === 'providers') return '开关实时同步到卡片 · 点击供应商名称可重命名';
-  return '直接输入筛选 · 拖拽排序 · 右键管理 · Alt+点击打开经典菜单';
+  return '输入筛选 · 拖拽排序 · 右键管理 · Alt+点击打开经典菜单';
 }
 
-// Footer: status/hint on the left, optional fusion error + apply button on the right.
+// Footer: one status/hint line; Fusion actions and pairing state live in the slot bar.
 function renderFoot() {
   const foot = panel?.querySelector('.dmp-foot');
   if (!foot || !panelState) return;
   while (foot.firstChild) foot.removeChild(foot.firstChild);
-  foot.appendChild(el('span', 'dmp-foot-msg' + (panelState.status ? ' dmp-status' : ''),
+  foot.appendChild(el('span', 'dmp-foot-msg' + (panelState.status ? ' dmp-status' : '')
+    + (panelState.statusError ? ' dmp-status-err' : ''),
     panelState.status || defaultFootHint(panelState.mode)));
-  if (panelState.mode === 'fusion') renderFusionFooter();
-}
-
-function renderFusionFooter() {
-  if (!panel || !panelState || panelState.mode !== 'fusion') return;
-  const foot = panel.querySelector('.dmp-foot');
-  if (!foot) return;
-  const oldApply = panel.querySelector('.dmp-apply'); if (oldApply) oldApply.remove();
-  const oldErr = panel.querySelector('.dmp-err'); if (oldErr) oldErr.remove();
-  if (!lastState) return;
-  const slots = panelState.fusionSlots;
-  const err = el('span', 'dmp-err');
-  const apply = el('button', 'dmp-apply', '使用此组合');
-  apply.disabled = !(slots.lead && slots.sidekick);
-  apply.addEventListener('click', async () => {
-    err.textContent = '';
-    if (err.parentNode === foot) err.remove();
-    apply.disabled = true;
-    saveDraft();
-    try {
-      const result = await postFusion({ lead: slots.lead, sidekick: slots.sidekick,
-        currentUid: panelState.value });
-      if (result.error === 'same_model') { err.textContent = '两个槽位不能使用同一模型'; apply.disabled = false; foot.insertBefore(err, apply); return; }
-      if (result.error === 'invalid_ref') { err.textContent = '所选模型不可用'; apply.disabled = false; foot.insertBefore(err, apply); return; }
-      if (result.uid) { selectModel(result.uid); return; }
-      err.textContent = '本地服务错误'; apply.disabled = false;
-    } catch {
-      err.textContent = '本地服务未就绪'; apply.disabled = false;
-    }
-    foot.insertBefore(err, apply);
-  });
-  if (slots.lead && slots.sidekick) {
-    const sideCand = (lastState?.fusionCandidates?.sidekicks || []).find(item =>
-      item.ref.kind === slots.sidekick.kind && item.ref.uid === slots.sidekick.uid);
-    if (pairingTag(slots.lead, sideCand) === 'unofficial') {
-      const warn = el('span', 'dmp-warn', '非官方配对：主模型可能承担更多工作、消耗更多额度');
-      warn.title = UNOFFICIAL_PAIR_HINT;
-      foot.appendChild(warn);
-    }
-  }
-  foot.appendChild(apply);
 }
 
 // Bottom edge of the window's title bar: clicks on a drag region never reach
@@ -2148,7 +2153,7 @@ function openPanel(trigger, located) {
   panelState = { trigger, located, mode: startsFusion ? 'fusion' : 'single', filter: '',
     value, activeSlot: 'lead', cardStates: new Map(),
     fusionSlots: { lead: null, sidekick: null },
-    prefSets: loadPrefs(), menu: null, editing: null,
+    prefs: loadPrefs(), menu: null, editing: null,
     dragIndex: null, suppressClick: false, status: '',
     providers: [], provSel: 'devin', provSearch: '', provOnlyShown: false,
     provEdit: null, provConfirmDelete: false, provError: '' };
@@ -2239,7 +2244,7 @@ function openPanel(trigger, located) {
     if (panelState.mode === 'providers') return;
     if (skipsPanelHotkeys(active)) return;
     if (event.key === 'Enter') {
-      const first = panel.querySelector('.dmp-card:not(.dmp-off):not(.dmp-add)');
+      const first = panel.querySelector('.dmp-card:not(.dmp-off):not(.dmp-held):not(.dmp-add)');
       if (first) first.click();
     } else if (event.key.length === 1 && !event.altKey && !event.ctrlKey && !event.metaKey) {
       filter.focus();
