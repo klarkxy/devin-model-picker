@@ -7,7 +7,7 @@ const os = require('node:os');
 const { createRequire } = require('node:module');
 const vm = require('node:vm');
 const { startBackend, controlFile, runtimeIdentity } = require('../src/runtime/backend.cjs');
-const { readNativeModels } = require('../src/runtime/native-models.cjs');
+const { readNativeModels, renewOwnerLease } = require('../src/runtime/native-models.cjs');
 const { collect } = require('../src/runtime/bridge.cjs');
 
 const { buildCatalog } = require('../src/catalog.cjs');
@@ -181,6 +181,37 @@ test('nativeSetSignature changes only with the native set, not call order', () =
     'disabled flag is part of the signature');
   assert.notEqual(nativeSetSignature(a), nativeSetSignature([{ uid: 'x', label: 'X2' }, { uid: 'y', label: 'Y' }]),
     'label change detected');
+});
+
+
+test('renewOwnerLease sends the bearer token and extension owner pid without throwing on failures', async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'dmp-owner-lease-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const token = 'd'.repeat(64);
+  fs.writeFileSync(controlFile(root), JSON.stringify({ instanceId: 'i', rootId: 'r', sourceId: 's', token }), { mode: 0o600 });
+  const calls = [];
+  const ok = await renewOwnerLease({ root, port: 39852, ownerPid: 4321, request: async (url, options = {}) => {
+    calls.push({ url, options });
+    return new Response(JSON.stringify({ instanceId: 'i' }), { status: 200 });
+  } });
+  assert.equal(ok, true);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].url, 'http://127.0.0.1:39852/_runtime/owner');
+  assert.equal(calls[0].options.method, 'POST');
+  assert.equal(calls[0].options.headers.authorization, 'Bearer ' + token);
+  assert.equal(calls[0].options.headers['x-dmp-owner'], '4321');
+
+  calls.length = 0;
+  fs.rmSync(controlFile(root));
+  assert.equal(await renewOwnerLease({ root, request: async () => { calls.push(1); throw new Error('must not be called'); } }), false,
+    'a missing control file performs no request');
+  fs.writeFileSync(controlFile(root), JSON.stringify({ instanceId: 'i', token: 'not-a-token' }));
+  assert.equal(await renewOwnerLease({ root, request: async () => { calls.push(1); throw new Error('must not be called'); } }), false,
+    'an invalid control token performs no request');
+  assert.deepEqual(calls, []);
+  fs.writeFileSync(controlFile(root), JSON.stringify({ instanceId: 'i', rootId: 'r', sourceId: 's', token }));
+  assert.equal(await renewOwnerLease({ root, request: async () => { throw new Error('connection refused'); } }), false,
+    'request rejection is swallowed');
 });
 
 test('readNativeModels sends the extension host owner pid with the authenticated poll', async t => {

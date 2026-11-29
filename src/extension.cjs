@@ -10,7 +10,7 @@ const { createLsBridge } = require('./runtime/bridge.cjs');
 const { backendEnvironment } = require('./runtime/backend-env.cjs');
 const { runtimeIdentity, controlFile, PORT, MANAGEMENT_PROTOCOL } = require('./runtime/backend.cjs');
 const { readReceipt, remember, saveReceipt, valueAt, restoreObject, permitted } = require('./lifecycle/owned-settings.cjs');
-const { readNativeModels, nativeSetSignature, createNativeReleaseWatch } = require('./runtime/native-models.cjs');
+const { readNativeModels, renewOwnerLease, nativeSetSignature, createNativeReleaseWatch } = require('./runtime/native-models.cjs');
 const { createPickerRefresh } = require('./runtime/picker-refresh.cjs');
 const { isHostDisabled } = require('./lifecycle/host-disabled.cjs');
 const { applyInjection, removeInjection } = require('./inject.cjs');
@@ -152,6 +152,13 @@ async function activate(context) {
   const output = vscode.window.createOutputChannel('Devin Model Picker');
   context.subscriptions.push(output);
   const log = (event, data) => output.appendLine(JSON.stringify({ time: new Date().toISOString(), event, ...(data || {}) }));
+  const root = context.globalStorageUri.fsPath, configFile = path.join(root, 'config.json');
+  fs.mkdirSync(root, { recursive: true, mode: 0o700 });
+  // Owner renewal is unconditional: disabling the extension must not strand
+  // CLI sessions that still point at the shared local backend.
+  const ownerHeartbeat = setInterval(() => { void renewOwnerLease({ root, request: fetch }); }, 15000);
+  ownerHeartbeat.unref?.();
+  context.subscriptions.push({ dispose: () => clearInterval(ownerHeartbeat) });
   const legacy = vscode.extensions.getExtension('local.devin-fusion-byok');
   if (legacy?.isActive) {
     log('legacy-extension-active');
@@ -162,8 +169,6 @@ async function activate(context) {
   // disabled copy should still be able to offer a fix release.
   try { require('./update.cjs').createUpdateHost({ vscode, context, log }); }
   catch { log('update-host-unavailable'); }
-  const root = context.globalStorageUri.fsPath, configFile = path.join(root, 'config.json');
-  fs.mkdirSync(root, { recursive: true, mode: 0o700 });
   if (!fs.existsSync(configFile)) writeConfig(configFile, importLegacy());
   const config = () => readConfig(configFile);
   let hostCatalog;
@@ -221,6 +226,18 @@ async function activate(context) {
   };
   const recoverBackend = async signal => {
     try {
+      // A native-catalog parse/size failure is not a runtime failure. Replace
+      // the backend only when even a bare health probe cannot connect.
+      const timeout = signal ? AbortSignal.any([signal, AbortSignal.timeout(1000)]) : AbortSignal.timeout(1000);
+      let reachable = false;
+      try {
+        const probe = await fetch('http://127.0.0.1:' + PORT + '/health', { signal: timeout });
+        reachable = true;
+        try { await probe.body?.cancel?.(); } catch {}
+      } catch (error) {
+        if (signal?.aborted) throw new RuntimeError('cancelled');
+      }
+      if (reachable) return;
       await ensureBackend({ root, extensionPath: context.extensionPath, signal, log,
         proxyUrl: vscode.workspace.getConfiguration('http').get('proxy', '') });
       log('runtime-recovered');

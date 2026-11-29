@@ -279,9 +279,21 @@ async function ownerBackendFixture(t, options = {}) {
       fetch('http://127.0.0.1:' + backend.port + '/_runtime/shutdown', { method: 'POST', headers: { authorization: 'Bearer ' + token } }) };
 }
 
-test('owner watchdog stops only after startup legacy grace passes', async t => {
+test('owner watchdog stops on the first tick after the only initial owner dies', async t => {
   let at = 0;
-  const f = await ownerBackendFixture(t, { owners: [111], isAlive: () => false, now: () => at, ownerCheckMs: 5, legacyLeaseMs: 100 });
+  const alive = new Set([111]);
+  const f = await ownerBackendFixture(t, { owners: [111], isAlive: pid => alive.has(pid), now: () => at,
+    ownerCheckMs: 5, ownerLeaseMs: 1000, legacyLeaseMs: 5000 });
+  await new Promise(resolve => setTimeout(resolve, 20));
+  assert.equal((await fetch(f.base + '/health')).status, 200, 'the live initial owner keeps the backend up');
+  alive.delete(111);
+  assert.equal(await stoppedWithin(f.backend, 300), true, 'no startup legacy grace applies once a valid initial owner exists');
+  assert.ok(f.logs.some(entry => entry[0] === 'owners-exited'));
+});
+
+test('owner watchdog without initial owners stops only after startup legacy grace passes', async t => {
+  let at = 0;
+  const f = await ownerBackendFixture(t, { owners: [], isAlive: () => false, now: () => at, ownerCheckMs: 5, legacyLeaseMs: 100 });
   await new Promise(resolve => setTimeout(resolve, 30));
   assert.equal((await fetch(f.base + '/health')).status, 200, 'startup grace keeps the backend up briefly');
   at = 101;
@@ -289,21 +301,46 @@ test('owner watchdog stops only after startup legacy grace passes', async t => {
   assert.ok(f.logs.some(entry => entry[0] === 'owners-exited'));
 });
 
+test('owner watchdog clock gaps refresh live owners before evaluating leases', async t => {
+  let at = 0;
+  const f = await ownerBackendFixture(t, { owners: [111], isAlive: () => true, now: () => at,
+    ownerCheckMs: 5, ownerLeaseMs: 20, legacyLeaseMs: 0 });
+  await new Promise(resolve => setTimeout(resolve, 15));
+  at = 100;
+  await new Promise(resolve => setTimeout(resolve, 30));
+  assert.equal((await fetch(f.base + '/health')).status, 200,
+    'the gap tick refreshes the live owner instead of treating its old lease as expired');
+});
+
+test('owner watchdog clock gaps still drop dead owners', async t => {
+  let at = 0;
+  const alive = new Set([111]);
+  const f = await ownerBackendFixture(t, { owners: [111], isAlive: pid => alive.has(pid), now: () => at,
+    ownerCheckMs: 5, ownerLeaseMs: 1000, legacyLeaseMs: 0 });
+  await new Promise(resolve => setTimeout(resolve, 15));
+  alive.delete(111);
+  at = 100;
+  assert.equal(await stoppedWithin(f.backend, 500), true,
+    'a dead owner is removed on the gap tick and the next normal tick may shut down');
+});
+
 test('owner leases expire unless refreshed by an authenticated native-model poll', async t => {
   let at = 0;
   const alive = new Set([111, 222]);
-  const f = await ownerBackendFixture(t, { owners: [111], isAlive: pid => alive.has(pid), now: () => at, ownerCheckMs: 5, ownerLeaseMs: 50, legacyLeaseMs: 10 });
+  const f = await ownerBackendFixture(t, { owners: [111], isAlive: pid => alive.has(pid), now: () => at, ownerCheckMs: 20, ownerLeaseMs: 30, legacyLeaseMs: 10 });
+  const tick = () => new Promise(resolve => setTimeout(resolve, 35));
   const poll = owner => fetch(f.base + '/_runtime/native-models', { headers: {
     authorization: 'Bearer ' + f.control().token, ...(owner ? { 'x-dmp-owner': owner } : {}),
   } });
   assert.equal((await poll('222')).status, 200);
   alive.delete(111);
-  at = 40;
+  at = 10;
   assert.equal((await poll('222')).status, 200, 'the live owner refreshes its lease');
-  at = 80;
-  await new Promise(resolve => setTimeout(resolve, 25));
+  await tick();
+  at = 25;
+  await tick();
   assert.equal((await fetch(f.base + '/health')).status, 200, 'refreshed pid 222 is still inside its lease');
-  at = 95;
+  at = 45;
   assert.equal(await stoppedWithin(f.backend), true, 'unrefreshed pid 222 expires after ownerLeaseMs');
 });
 

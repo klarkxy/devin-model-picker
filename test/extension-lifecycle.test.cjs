@@ -22,7 +22,7 @@ function fixture(t, initial = {}) {
   fs.writeFileSync(path.join(root, 'runtime-control.json'), JSON.stringify({
     instanceId: 'i', rootId: 'r', sourceId: 's', token: 'c'.repeat(64),
   }), { mode: 0o600 });
-  const commands = new Map(), logs = [], notices = [], errors = [], watchers = [];
+  const commands = new Map(), logs = [], notices = [], errors = [], watchers = [], intervals = [];
   const agentEnv = { ...(initial.agentEnv || {}) };
   const updates = [];
   const settings = {
@@ -51,18 +51,32 @@ function fixture(t, initial = {}) {
     },
   };
   const identity = { service: 'devin-model-picker', version: '0.1.0', sourceId: 's', networkId: 'n', rootId: 'r' };
-  let fetchImpl = async url => {
+  let refuseHealth = false;
+  let crashPending = initial.crashAfterActivation === true;
+  let fetchImpl = async (url, options = {}) => {
     calls.fetchUrls.push(url);
+    calls.fetchRequests.push({ url, options });
+    if (String(url).endsWith('/health') && refuseHealth) {
+      throw Object.assign(new TypeError('fetch failed'), { cause: { code: 'ECONNREFUSED' } });
+    }
+    if (String(url).endsWith('/_runtime/owner') && crashPending) {
+      crashPending = false;
+      refuseHealth = true;
+    }
     return new Response(JSON.stringify({ ...identity, managementProtocol: 1, instanceId: 'i', activeRequests: 0, draining: false }));
   };
-  const calls = { apply: [], remove: [], acp: [], ls: [], host: [], refresh: [], executed: [], nativeReads: 0, fetchUrls: [] };
+  const calls = { apply: [], remove: [], acp: [], ls: [], host: [], refresh: [], executed: [], nativeReads: 0, fetchUrls: [], fetchRequests: [], spawn: [] };
   const native = { models: initial.nativeModels || [], release: initial.nativeRelease || [] };
   let nativeFailures = initial.nativeFailures || 0;
   let acpInstalled = { dispose() { calls.acpDisposed = (calls.acpDisposed || 0) + 1; } };
   const overrides = {
     vscode,
     'node:fs': { ...fs, watchFile: (_f, _o, cb) => watchers.push(cb), unwatchFile: () => {} },
-    'node:child_process': { spawn: () => { const c = new EventEmitter(); c.unref = () => {}; return c; } },
+    'node:child_process': { spawn: (...args) => {
+      calls.spawn.push(args);
+      refuseHealth = false;
+      const c = new EventEmitter(); c.unref = () => {}; return c;
+    } },
     './inject.cjs': {
       applyInjection: options => { calls.apply.push(options); return { ok: true, changed: true }; },
       removeInjection: options => { calls.remove.push(options); return initial.removeResult ?? { changed: true }; },
@@ -97,7 +111,13 @@ function fixture(t, initial = {}) {
   const module = { exports: {} };
   vm.runInNewContext(fs.readFileSync(filename, 'utf8'), {
     module, exports: module.exports, process, Buffer, URL,
-    AbortController, AbortSignal, setInterval, clearInterval,
+    AbortController, AbortSignal,
+    setInterval: (fn, ms) => {
+      const timer = setInterval(fn, ms);
+      intervals.push({ fn, ms, timer });
+      return timer;
+    },
+    clearInterval,
     setTimeout: (fn, _ms) => setTimeout(fn, 0), clearTimeout,
     fetch: (...args) => fetchImpl(...args),
     require: name => Object.hasOwn(overrides, name) ? overrides[name] : realRequire(name),
@@ -106,7 +126,7 @@ function fixture(t, initial = {}) {
     globalState: { get: (k, fb) => state.has(k) ? state.get(k) : fb,
       update: async (k, v) => v === undefined ? state.delete(k) : state.set(k, v) } };
   t.after(async () => { try { await module.exports.deactivate(); } catch {} context.subscriptions.forEach(s => s.dispose?.()); });
-  return { ...module.exports, context, root, commands, logs, notices, errors, calls, agentEnv, updates, native,
+  return { ...module.exports, context, root, commands, logs, notices, errors, calls, agentEnv, updates, native, intervals,
     setHostDisabled: value => { hostDisabled = value === true; },
     settle: async (ticks = 30) => { for (let i = 0; i < ticks; i++) await next(); },
     until: async (fn, ticks = 200) => { for (let i = 0; i < ticks && !fn(); i++) await next(); } };
@@ -230,14 +250,53 @@ test('the host catalog refresh fires through the real native signature for merge
     `expected the host catalog refresh on native entries, got ${f.calls.refresh.length}`);
 });
 
-test('a failed native poll triggers backend recovery', async t => {
+test('a failed native poll does not replace a backend whose health endpoint still answers', async t => {
   const f = fixture(t, { nativeFailures: 1 });
   await f.activate(f.context);
-  await f.until(() => f.calls.fetchUrls.filter(url => url.endsWith('/_runtime/owner')).length >= 2);
-  assert.ok(f.calls.nativeReads >= 1, 'the startup native poll failed before recovery');
-  assert.ok(f.calls.fetchUrls.filter(url => url.endsWith('/health')).length >= 2,
-    'recovery probes the backend health endpoint');
-  assert.ok(f.calls.fetchUrls.filter(url => url.endsWith('/_runtime/owner')).length >= 2,
-    'activation and recovery both register this extension host');
-  assert.ok(f.logs.some(line => line.includes('runtime-recovered')), 'successful recovery is logged');
+  await f.until(() => f.calls.fetchUrls.filter(url => url.endsWith('/health')).length >= 2);
+  await f.settle();
+  assert.ok(f.calls.nativeReads >= 1, 'the startup native poll failed before the health probe');
+  assert.equal(f.calls.spawn.length, 0, 'a reachable backend is never respawned');
+  assert.equal(f.calls.fetchUrls.filter(url => url.endsWith('/health')).length, 2,
+    'only activation and the reachability probe hit health; ensureBackend never starts');
+  assert.equal(f.calls.fetchUrls.filter(url => url.endsWith('/_runtime/owner')).length, 1,
+    'only the activation handshake registers the owner; recovery does not run');
+  assert.equal(f.logs.some(line => line.includes('runtime-recovered')), false);
+});
+
+test('a failed native poll respawns an unreachable backend and the next poll restores the catalog', async t => {
+  const f = fixture(t, { nativeFailures: 1, crashAfterActivation: true,
+    nativeModels: [{ uid: 'swe-2', label: 'SWE-2', disabled: false, isModelRouter: false, harnessUids: ['swe-1p6'] }] });
+  await f.activate(f.context);
+  await f.until(() => f.calls.spawn.length === 1
+    && f.calls.fetchUrls.filter(url => url.endsWith('/_runtime/owner')).length >= 2
+    && f.logs.some(line => line.includes('runtime-recovered')));
+  assert.equal(f.calls.spawn[0][1][2], String(process.pid), 'the replacement backend is owned by this extension host');
+  assert.equal(f.calls.fetchUrls.filter(url => url.endsWith('/health')).length, 4,
+    'activation, recovery probe, failed ensure probe and post-spawn probe each hit health once');
+  await f.settle();
+  const sync = f.intervals.find(entry => entry.ms === 3000);
+  assert.ok(sync, 'native sync interval is registered');
+  const refreshes = f.calls.refresh.length;
+  sync.fn();
+  await f.until(() => f.calls.nativeReads >= 2);
+  await f.settle();
+  assert.ok(f.calls.refresh.length > refreshes, 'the successful next poll restores the ready native catalog');
+});
+
+test('the owner heartbeat continues after the extension is disabled', async t => {
+  const f = fixture(t);
+  await f.activate(f.context);
+  await f.settle();
+  const heartbeat = f.intervals.find(entry => entry.ms === 15000);
+  assert.ok(heartbeat, 'the unconditional owner heartbeat interval is registered');
+  await f.commands.get('devinModelPicker.disable')();
+  const before = f.calls.fetchRequests.filter(call => call.url.endsWith('/_runtime/owner')).length;
+  heartbeat.fn();
+  await f.until(() => f.calls.fetchRequests.filter(call => call.url.endsWith('/_runtime/owner')).length > before);
+  const renewal = f.calls.fetchRequests.filter(call => call.url.endsWith('/_runtime/owner')).at(-1);
+  assert.equal(renewal.options.method, 'POST');
+  assert.equal(renewal.options.headers.authorization, 'Bearer ' + 'c'.repeat(64));
+  assert.equal(renewal.options.headers['x-dmp-owner'], String(process.pid));
+  assert.equal(f.calls.spawn.length, 0, 'the heartbeat never spawns or recovers the backend');
 });

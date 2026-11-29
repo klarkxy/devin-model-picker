@@ -58,7 +58,8 @@ async function startBackend({ root, port = PORT, log = () => {}, owners, isAlive
     const pid = validOwnerPid(owner);
     if (pid !== undefined) ownerPids.set(pid, now());
   }
-  let legacyUntil = now() + legacyLeaseMs;
+  const hasInitialOwner = Array.isArray(owners) && owners.some(owner => validOwnerPid(owner) !== undefined);
+  let legacyUntil = hasInitialOwner ? 0 : now() + legacyLeaseMs;
   const registerOwner = value => {
     const pid = ownerHeaderPid(value);
     if (ownerPids && pid !== undefined) ownerPids.set(pid, now());
@@ -241,8 +242,21 @@ async function startBackend({ root, port = PORT, log = () => {}, owners, isAlive
     return closing;
   }
   if (ownerPids) {
+    let lastTick = now();
     ownerWatch = setInterval(() => {
       const at = now();
+      const gapTick = at - lastTick > ownerCheckMs * 5;
+      lastTick = at;
+      if (gapTick) {
+        // A sleeping clock can jump beyond every lease at once. Dead owners are
+        // still dropped, but live owners get a fresh lease and shutdown is
+        // deferred to the next normal tick.
+        for (const [pid] of ownerPids) {
+          if (!isAlive(pid)) ownerPids.delete(pid);
+          else ownerPids.set(pid, at);
+        }
+        return;
+      }
       for (const [pid, lastSeen] of ownerPids) if (!isAlive(pid) || at - lastSeen > ownerLeaseMs) ownerPids.delete(pid);
       if (ownerPids.size === 0 && at >= legacyUntil && !closing) {
         log('owners-exited');
