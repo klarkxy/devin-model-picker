@@ -650,9 +650,10 @@ function slotCardKey(ref, cards, fallbackCards) {
 // Migrate legacy fusion BYOK favorites/aliases keyed by display labels onto
 // the canonical modelId card keys. Only the first candidate for a familyKey
 // represents the old card key; later effort variants may carry colliding
-// suffixed labels. Consumed legacy entries are removed so user edits are never
-// resurrected on a later migration pass. Mutates prefs and legacy; returns
-// whether either changed.
+// suffixed labels. Distinct families can share one display label, so each
+// legacy key fans out to every matching modelId key. Consumed legacy entries
+// are removed so user edits are never resurrected on a later migration pass.
+// Mutates prefs and legacy; returns whether either changed.
 function migrateLegacyKeys(prefs, legacy, candidates) {
   let changed = false;
   const firstByFamily = new Map();
@@ -660,29 +661,36 @@ function migrateLegacyKeys(prefs, legacy, candidates) {
     if (candidate?.ref?.kind !== 'byok' || !candidate.familyKey || firstByFamily.has(candidate.familyKey)) continue;
     firstByFamily.set(candidate.familyKey, candidate);
   }
+  const keyMap = new Map();
   for (const candidate of firstByFamily.values()) {
     const modelId = String(candidate.familyKey).split(':').slice(2).join(':');
     if (!modelId) continue;
     const newKey = cardKey(cardName(modelId));
     const legacyKey = cardKey(cardName(candidate.legacyFamilyLabel || candidate.familyLabel || candidate.label));
     if (!newKey || !legacyKey || newKey === legacyKey) continue;
+    if (!keyMap.has(legacyKey)) keyMap.set(legacyKey, new Set());
+    keyMap.get(legacyKey).add(newKey);
+  }
+  for (const [legacyKey, newKeys] of keyMap) {
     const hasFavorite = (legacy?.favorites || []).includes(legacyKey);
     const alias = legacy?.aliases?.[legacyKey];
     const hasAlias = alias !== undefined;
     if (!hasFavorite && !hasAlias) continue;
-    if (hasFavorite && !prefs.favorites.includes(newKey)) {
-      prefs.favorites.push(newKey);
-      changed = true;
-    }
-    if (hasAlias && prefs.aliases[newKey] === undefined) {
-      prefs.aliases[newKey] = alias;
-      changed = true;
-    }
     if (hasFavorite) {
+      for (const newKey of newKeys) {
+        if (prefs.favorites.includes(newKey)) continue;
+        prefs.favorites.push(newKey);
+        changed = true;
+      }
       legacy.favorites = legacy.favorites.filter(key => key !== legacyKey);
       changed = true;
     }
     if (hasAlias) {
+      for (const newKey of newKeys) {
+        if (prefs.aliases[newKey] !== undefined) continue;
+        prefs.aliases[newKey] = alias;
+        changed = true;
+      }
       delete legacy.aliases[legacyKey];
       changed = true;
     }
@@ -1101,8 +1109,9 @@ function fusionLegacyFrom(data) {
 function loadPrefs() {
   try {
     const data = JSON.parse(localStorage.getItem(LS_KEY) || '{}');
-    return { prefs: mergePrefs(data), fusionLegacy: fusionLegacyFrom(data) };
-  } catch { return { prefs: mergePrefs(null), fusionLegacy: null }; }
+    return { prefs: mergePrefs(data), fusionLegacy: fusionLegacyFrom(data),
+      fusionPrefsPending: data?.fusionPrefs !== undefined };
+  } catch { return { prefs: mergePrefs(null), fusionLegacy: null, fusionPrefsPending: false }; }
 }
 function savePrefs() {
   try {
@@ -1114,6 +1123,7 @@ function savePrefs() {
       data.fusionLegacy = { favorites: [...legacy.favorites], aliases: { ...legacy.aliases } };
     } else delete data.fusionLegacy;
     localStorage.setItem(LS_KEY, JSON.stringify(data));
+    if (panelState) panelState.fusionPrefsPending = false;
   } catch {}
 }
 function activePrefs() {
@@ -1372,9 +1382,11 @@ async function pickerPost(path, body) {
 }
 
 function migrateFusionLegacy() {
-  if (!panelState?.fusionLegacy || !lastState?.fusionCandidates) return;
-  migrateLegacyKeys(panelState.prefs, panelState.fusionLegacy, lastState.fusionCandidates);
-  savePrefs();
+  if (!panelState || !lastState?.fusionCandidates) return;
+  const changed = panelState.fusionLegacy
+    ? migrateLegacyKeys(panelState.prefs, panelState.fusionLegacy, lastState.fusionCandidates)
+    : false;
+  if (changed || panelState.fusionPrefsPending) savePrefs();
 }
 
 // After a write, the catalog updates once config.json has propagated to the
@@ -2265,7 +2277,8 @@ function openPanel(trigger, located) {
   panelState = { trigger, located, mode: startsFusion ? 'fusion' : 'single', filter: '',
     value, activeSlot: 'lead', cardStates: new Map(),
     fusionSlots: { lead: null, sidekick: null },
-    prefs: loadedPrefs.prefs, fusionLegacy: loadedPrefs.fusionLegacy, menu: null, editing: null,
+    prefs: loadedPrefs.prefs, fusionLegacy: loadedPrefs.fusionLegacy,
+    fusionPrefsPending: loadedPrefs.fusionPrefsPending, menu: null, editing: null,
     dragIndex: null, suppressClick: false, status: '',
     providers: [], provSel: 'devin', provSearch: '', provOnlyShown: false,
     provEdit: null, provConfirmDelete: false, provError: '' };

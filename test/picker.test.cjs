@@ -577,6 +577,24 @@ test('migrateLegacyKeys uses the first candidate per family and avoids effort-la
   assert.deepEqual(legacy, { favorites: [], aliases: {} }, 'migrated legacy entries are consumed');
 });
 
+test('migrateLegacyKeys fans one shared legacy key out to every matching family', () => {
+  const candidateA = { ref: { kind: 'byok', uid: 'dmp-p-deepseek-chat-0' }, label: 'P · DeepSeek V3.2',
+    familyKey: 'byok:p:deepseek-chat', legacyFamilyLabel: 'DeepSeek V3.2', familyLabel: 'DeepSeek V3.2' };
+  const candidateB = { ref: { kind: 'byok', uid: 'dmp-p-deepseek-exp-0' }, label: 'P · DeepSeek V3.2',
+    familyKey: 'byok:p:deepseek-v3.2-exp', legacyFamilyLabel: 'DeepSeek V3.2', familyLabel: 'DeepSeek V3.2' };
+  const keyA = picker.cardKey(picker.cardName('deepseek-chat'));
+  const keyB = picker.cardKey(picker.cardName('deepseek-v3.2-exp'));
+  assert.notEqual(keyA, keyB);
+  const legacyKey = 'deepseek|3.2|';
+  const prefs = { order: [], favorites: [], hidden: [], aliases: { [keyB]: 'Existing Wins' } };
+  const legacy = { favorites: [legacyKey], aliases: { [legacyKey]: 'Legacy Alias' } };
+  assert.equal(picker.migrateLegacyKeys(prefs, legacy, { leads: [candidateA], sidekicks: [candidateB] }), true);
+  assert.deepEqual(prefs.favorites, [keyA, keyB], 'both display-name twins receive the favorite');
+  assert.equal(prefs.aliases[keyA], 'Legacy Alias');
+  assert.equal(prefs.aliases[keyB], 'Existing Wins', 'an existing alias on one target wins only there');
+  assert.deepEqual(legacy, { favorites: [], aliases: {} }, 'the shared legacy entry is consumed once');
+});
+
 test('migrateLegacyKeys keeps absent models until they reappear and never resurrects user edits', () => {
   const candidate = { ref: { kind: 'byok', uid: 'dmp-p-deepseek-chat-0' }, label: 'P · DeepSeek V3.2',
     providerName: 'P', familyKey: 'byok:p:deepseek-chat', legacyFamilyLabel: 'DeepSeek V3.2', familyLabel: 'DeepSeek V3.2' };
@@ -1193,6 +1211,11 @@ test('DOM regression: trigger label clears data-devin-zh-skip on single model an
   fiber.hostProps.onModelSelect({ modelUid: pairA });
   body.appendChild(fiber.button);
   vm.runInNewContext(fs.readFileSync(path.resolve(__dirname, '../media/picker.js'), 'utf8'), sandbox);
+  sandbox.localStorage.setItem(picker.LS_KEY, JSON.stringify({
+    prefs: { order: [], favorites: [], hidden: [], aliases: {} },
+    fusionPrefs: { lead: { favorites: ['legacy||absent'], aliases: { 'legacy||absent': 'Legacy Absent' } },
+      sidekick: { favorites: [], aliases: {} } },
+  }));
 
   assert.equal(fiber.button.querySelector('[data-label]').textContent, 'Claude Opus 5.5 High + SWE-2 High');
   assert.equal(fiber.button.hasAttribute('data-devin-zh-skip'), true);
@@ -1208,6 +1231,33 @@ test('DOM regression: trigger label clears data-devin-zh-skip on single model an
   assert.equal(fiber.button.querySelector('[data-label]').textContent, 'SWE-2 High');
   assert.equal(fiber.button.hasAttribute('data-devin-zh-skip'), false,
     'switching back to a single model must clear data-devin-zh-skip');
+
+  // Repeated migration passes with nothing left to migrate must not rewrite storage.
+  [...panel.querySelectorAll('.dmp-seg button')].find(b => b.textContent === '供应商').click();
+  await flush();
+  const magpieItem = panel.querySelectorAll('.dmp-pitem').find(item =>
+    item.querySelector('.pname')?.textContent === 'Magpie');
+  assert.ok(magpieItem, 'Magpie provider is listed');
+  magpieItem.click();
+  await flush();
+  assert.ok(panel.querySelector('.dmp-pdetail select'), 'provider detail rendered');
+  const rawSetItem = sandbox.localStorage.setItem;
+  const rawFetch = sandbox.fetch;
+  let storageWrites = 0;
+  let statePolls = 0;
+  sandbox.localStorage.setItem = (key, value) => { storageWrites++; rawSetItem(key, value); };
+  sandbox.fetch = async (url, options) => {
+    if (String(url).endsWith('/picker/state')) statePolls++;
+    return rawFetch(url, options);
+  };
+  for (let i = 0; i < 2; i++) {
+    const format = panel.querySelector('.dmp-pdetail select');
+    assert.ok(format, 'provider format selector remains rendered');
+    format.dispatchEvent({ type: 'change' });
+    await flush();
+  }
+  assert.ok(statePolls >= 2, 'both catalog edits drove migration polling passes');
+  assert.equal(storageWrites, 0, 'unchanged legacy migration does not write localStorage');
 
   // 2) Open panel in Fusion mode with real-data snapshot + fixture to inspect blocked lead card and official/unofficial sidekick cards.
   const { sandbox: sandboxReal, body: bodyReal, winListeners: realWinListeners } = createDomSandbox();
