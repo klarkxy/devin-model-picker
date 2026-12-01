@@ -5,10 +5,11 @@ const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
 const picker = require('../media/picker.js');
+const { createPickerDomHarness } = require('./support/picker-dom.cjs');
 
 test('picker.js exports pure helpers under node', () => {
   for (const key of ['cardName', 'effortLabel', 'filterNorm', 'groupCards', 'groupFusion', 'prefillFusion',
-    'defaultVariant', 'initialVariant', 'pairingTag', 'fusionPairLabel', 'triggerSelectionUid', 'triggerPairText',
+    'defaultVariant', 'initialVariant', 'familyIdentity', 'pairingTag', 'fusionPairLabel', 'triggerSelectionUid', 'triggerPairText',
     'acceptTriggerTextNode', 'matchByEffortName', 'slotCardKey', 'reorderShared', 'dropSubset', 'migrateLegacyKeys']) {
     assert.equal(typeof picker[key], 'function', key);
   }
@@ -546,6 +547,14 @@ test('initialVariant prefers live, then the remembered effort and toggles, then 
   assert.equal(picker.initialVariant(family, null, undefined).uid, 'medium');
 });
 
+test('familyIdentity uses stable provider ids for BYOK memories', () => {
+  assert.equal(picker.familyIdentity({ byok: false, providerName: 'Devin' }), 'devin');
+  assert.equal(picker.familyIdentity({ byok: true, providerId: 'p1', providerName: 'Magpie' }), 'b:p1');
+  assert.equal(picker.familyIdentity({ byok: true, providerId: null, providerName: 'Devin' }), null);
+  assert.equal(picker.familyIdentity({ byok: true, providerId: 'p1', providerName: 'Renamed' }), 'b:p1',
+    'a provider rename does not change the memory identity');
+});
+
 test('slotCardKey resolves occupancy across lead and sidekick candidate cards', () => {
   const leadCandidates = [
     { ref: { kind: 'native', uid: 'native-opus-lead-only' }, label: 'Claude Opus 5.5 High', providerName: 'Devin',
@@ -973,276 +982,7 @@ test('clipboardStatus reports success only after writeText resolves', async () =
 });
 
 test('DOM regression: trigger label clears data-devin-zh-skip on single model and fusion cards hide badges when blocked', async () => {
-  const frames = [];
-  const timers = [];
-  let timerId = 1;
-  function matchSimple(node, part) {
-    if (!node || node.nodeType !== 1) return false;
-    let rest = part.trim();
-    const nots = [];
-    rest = rest.replace(/:not\(([^)]+)\)/g, (_, inner) => { nots.push(inner); return ''; });
-    for (const neg of nots) if (matchSimple(node, neg)) return false;
-    const tagMatch = rest.match(/^[a-zA-Z0-9_-]+/);
-    if (tagMatch) {
-      if (node.tagName !== tagMatch[0].toUpperCase()) return false;
-      rest = rest.slice(tagMatch[0].length);
-    }
-    while (rest.length) {
-      if (rest[0] === '.') {
-        const m = rest.match(/^\.([a-zA-Z0-9_-]+)/);
-        if (!m || !node.classList.contains(m[1])) return false;
-        rest = rest.slice(m[0].length);
-      } else if (rest[0] === '#') {
-        const m = rest.match(/^#([a-zA-Z0-9_-]+)/);
-        if (!m || node.id !== m[1]) return false;
-        rest = rest.slice(m[0].length);
-      } else if (rest[0] === '[') {
-        const m = rest.match(/^\[([^=\]]+)(?:="([^"]*)")?\]/);
-        if (!m) return false;
-        if (!node.hasAttribute(m[1])) return false;
-        if (m[2] !== undefined && node.getAttribute(m[1]) !== m[2]) return false;
-        rest = rest.slice(m[0].length);
-      } else {
-        return false;
-      }
-    }
-    return true;
-  }
-  function matchSelector(node, sel) {
-    const parts = sel.trim().split(/\s+/);
-    if (!matchSimple(node, parts[parts.length - 1])) return false;
-    let cur = node.parentElement;
-    for (let i = parts.length - 2; i >= 0; i--) {
-      while (cur && !matchSimple(cur, parts[i])) cur = cur.parentElement;
-      if (!cur) return false;
-      cur = cur.parentElement;
-    }
-    return true;
-  }
-  function makeNode(nodeType, tagOrText) {
-    const attrs = Object.create(null);
-    const children = [];
-    const listeners = new Map();
-    const classes = new Set();
-    let idVal = '';
-    const node = {
-      nodeType,
-      tagName: nodeType === 1 ? String(tagOrText).toUpperCase() : undefined,
-      childNodes: children,
-      get children() { return children.filter(c => c.nodeType === 1); },
-      get firstChild() { return children[0] || null; },
-      get nextSibling() {
-        const p = node.parentElement;
-        if (!p) return null;
-        const i = p.childNodes.indexOf(node);
-        return i >= 0 ? p.childNodes[i + 1] || null : null;
-      },
-      get previousElementSibling() {
-        const p = node.parentElement;
-        if (!p) return null;
-        const els = p.children;
-        const i = els.indexOf(node);
-        return i > 0 ? els[i - 1] : null;
-      },
-      parentElement: null,
-      style: {},
-      offsetWidth: 720,
-      scrollTop: 0,
-      disabled: false,
-      value: '',
-      title: '',
-      placeholder: '',
-      get id() { return idVal; },
-      set id(v) { idVal = String(v || ''); if (idVal) attrs.id = idVal; else delete attrs.id; },
-      classList: {
-        add(...names) { for (const n of names) if (n) classes.add(n); },
-        remove(...names) { for (const n of names) classes.delete(n); },
-        toggle(n, force) {
-          const on = force === undefined ? !classes.has(n) : !!force;
-          if (on) classes.add(n); else classes.delete(n);
-          return on;
-        },
-        contains(n) { return classes.has(n); },
-      },
-      get className() { return [...classes].join(' '); },
-      set className(v) { classes.clear(); for (const c of String(v || '').split(/\s+/)) if (c) classes.add(c); },
-      setAttribute(name, value) {
-        const val = value == null ? '' : String(value);
-        attrs[name] = val;
-        if (name === 'id') idVal = val;
-      },
-      getAttribute(name) { return Object.prototype.hasOwnProperty.call(attrs, name) ? attrs[name] : null; },
-      hasAttribute(name) { return Object.prototype.hasOwnProperty.call(attrs, name); },
-      removeAttribute(name) { delete attrs[name]; if (name === 'id') idVal = ''; },
-      appendChild(child) {
-        if (child.parentElement) child.parentElement.removeChild(child);
-        children.push(child);
-        child.parentElement = node;
-        return child;
-      },
-      insertBefore(child, ref) {
-        if (!ref) return node.appendChild(child);
-        if (child.parentElement) child.parentElement.removeChild(child);
-        const i = children.indexOf(ref);
-        if (i < 0) children.push(child); else children.splice(i, 0, child);
-        child.parentElement = node;
-        return child;
-      },
-      removeChild(child) {
-        const i = children.indexOf(child);
-        if (i >= 0) { children.splice(i, 1); child.parentElement = null; }
-        return child;
-      },
-      replaceChildren(...items) {
-        while (children.length) node.removeChild(children[0]);
-        for (const item of items) node.appendChild(item);
-      },
-      remove() { if (node.parentElement) node.parentElement.removeChild(node); },
-      contains(target) {
-        if (target === node) return true;
-        return children.some(c => c.contains(target));
-      },
-      closest(sel) {
-        let cur = node;
-        while (cur) {
-          if (cur.nodeType === 1 && sel.split(',').some(s => matchSelector(cur, s))) return cur;
-          cur = cur.parentElement;
-        }
-        return null;
-      },
-      querySelectorAll(sel) {
-        const out = [];
-        const parts = sel.split(',');
-        const walk = cur => {
-          for (const c of cur.children) {
-            if (parts.some(p => matchSelector(c, p))) out.push(c);
-            walk(c);
-          }
-        };
-        walk(node);
-        return out;
-      },
-      querySelector(sel) { return node.querySelectorAll(sel)[0] || null; },
-      addEventListener(type, fn) {
-        if (!listeners.has(type)) listeners.set(type, []);
-        listeners.get(type).push(fn);
-      },
-      removeEventListener(type, fn) {
-        const list = listeners.get(type);
-        if (list) listeners.set(type, list.filter(f => f !== fn));
-      },
-      dispatchEvent(ev) {
-        ev.target = ev.target || node;
-        for (const fn of [...(listeners.get(ev.type) || [])]) fn(ev);
-      },
-      click() { node.dispatchEvent({ type: 'click', stopPropagation() {}, preventDefault() {}, stopImmediatePropagation() {} }); },
-      focus() {},
-      getBoundingClientRect() { return { top: 400, bottom: 424, left: 100, right: 200, width: 100, height: 24 }; },
-    };
-    if (nodeType === 3) {
-      let val = String(tagOrText || '');
-      Object.defineProperty(node, 'nodeValue', { get: () => val, set: v => { val = String(v); } });
-      Object.defineProperty(node, 'textContent', { get: () => val, set: v => { val = String(v); } });
-    } else {
-      Object.defineProperty(node, 'textContent', {
-        get: () => children.map(c => c.textContent).join(''),
-        set: v => {
-          while (children.length) node.removeChild(children[0]);
-          if (v !== '' && v != null) node.appendChild(makeNode(3, String(v)));
-        },
-      });
-    }
-    return node;
-  }
-  const createDomSandbox = () => {
-    const head = makeNode(1, 'head');
-    const body = makeNode(1, 'body');
-    const htmlEl = makeNode(1, 'html');
-    htmlEl.appendChild(head);
-    htmlEl.appendChild(body);
-    const store = new Map();
-    const winListeners = new Map();
-    const docListeners = new Map();
-    const s = {
-      console: { log() {}, warn() {}, error() {} },
-      Response,
-      AbortSignal,
-      AbortController,
-      URL,
-      NodeFilter: { SHOW_TEXT: 4, FILTER_ACCEPT: 1, FILTER_REJECT: 2 },
-      MutationObserver: class { observe() {} disconnect() {} },
-      localStorage: { getItem: k => store.get(k) ?? null, setItem: (k, v) => store.set(k, String(v)) },
-      matchMedia: () => ({ matches: false }),
-      getComputedStyle: () => ({ backgroundColor: 'rgb(255, 255, 255)', fontFamily: 'sans-serif' }),
-      requestAnimationFrame: fn => frames.push(fn),
-      setTimeout: (fn, delay = 0) => { const id = timerId++; timers.push({ id, fn, delay }); return id; },
-      clearTimeout: id => { const i = timers.findIndex(t => t.id === id); if (i >= 0) timers.splice(i, 1); },
-      innerWidth: 1280,
-      innerHeight: 800,
-      addEventListener(type, fn) {
-        if (!winListeners.has(type)) winListeners.set(type, []);
-        winListeners.get(type).push(fn);
-      },
-      removeEventListener(type, fn) {
-        const list = winListeners.get(type);
-        if (list) winListeners.set(type, list.filter(f => f !== fn));
-      },
-      document: {
-        documentElement: htmlEl,
-        head,
-        body,
-        activeElement: null,
-        createElement: tag => makeNode(1, tag),
-        createTextNode: text => makeNode(3, text),
-        getElementById: id => htmlEl.querySelector('#' + id),
-        querySelector: sel => htmlEl.querySelector(sel),
-        querySelectorAll: sel => htmlEl.querySelectorAll(sel),
-        elementsFromPoint: () => [],
-        addEventListener(type, fn) {
-          if (!docListeners.has(type)) docListeners.set(type, []);
-          docListeners.get(type).push(fn);
-        },
-        removeEventListener(type, fn) {
-          const list = docListeners.get(type);
-          if (list) docListeners.set(type, list.filter(f => f !== fn));
-        },
-        createTreeWalker(root, _what, filter) {
-          const nodes = [];
-          const walk = cur => {
-            for (const c of cur.childNodes) {
-              if (c.nodeType === 3 && (!filter || filter.acceptNode(c) === 1)) nodes.push(c);
-              walk(c);
-            }
-          };
-          walk(root);
-          let idx = -1;
-          return { nextNode() { idx++; return nodes[idx] || null; } };
-        },
-      },
-    };
-    s.window = s;
-    s.globalThis = s;
-    s.self = s;
-    return { sandbox: s, body, winListeners };
-  };
-
-  const flush = async () => {
-    for (let i = 0; i < 6; i++) {
-      await new Promise(resolve => setTimeout(resolve, 0));
-      while (frames.length) frames.shift()();
-      while (timers.length) {
-        timers.sort((a, b) => a.delay - b.delay);
-        timers.shift().fn();
-      }
-      while (frames.length) frames.shift()();
-    }
-  };
-
-  const clickTrigger = (winListeners, button) => {
-    for (const fn of winListeners.get('click') || []) {
-      fn({ target: button, altKey: false, preventDefault() {}, stopImmediatePropagation() {} });
-    }
-  };
+  const { createDomSandbox, flush, clickTrigger } = createPickerDomHarness();
 
   // 1) Official Fusion A sets text and data-devin-zh-skip; switching back to single model clears it.
   const { sandbox, body, winListeners } = createDomSandbox();
@@ -1282,8 +1022,8 @@ test('DOM regression: trigger label clears data-devin-zh-skip on single model an
   assert.equal(convertedStorage.fusionPrefs, undefined, 'the conversion write consumes fusionPrefs');
   assert.deepEqual(convertedStorage.fusionLegacy, { favorites: ['legacy||absent'], aliases: { 'legacy||absent': 'Legacy Absent' } });
   assert.deepEqual(convertedStorage.variant, {
-    'fusion|opus|5.5||Devin': { effort: 'High', toggles: {} },
-    'fusion|swe|2||Devin': { effort: 'High', toggles: {} },
+    'fusion|opus|5.5||devin': { effort: 'High', toggles: {} },
+    'fusion|swe|2||devin': { effort: 'High', toggles: {} },
   }, 'live fusion variants seed the remembered variant store');
   [...panel.querySelectorAll('.dmp-seg button')].find(b => b.textContent === '单模型').click();
   panel.querySelectorAll('.dmp-card').find(c =>
@@ -1426,4 +1166,79 @@ test('DOM regression: trigger label clears data-devin-zh-skip on single model an
   assert.equal(fiberReal.button.querySelector('[data-label]').textContent, 'SWE-2 Medium');
   assert.equal(fiberReal.button.hasAttribute('data-devin-zh-skip'), false,
     'switching back to a single model must clear data-devin-zh-skip from the trigger');
+});
+
+
+test('card memory restores efforts across panel opens and preserves BYOK null defaults', async () => {
+  const { createDomSandbox, flush, clickTrigger } = createPickerDomHarness();
+  const { sandbox, body, winListeners } = createDomSandbox();
+  vm.runInNewContext(fs.readFileSync(path.resolve(__dirname, '../dev/fixture.js'), 'utf8'), sandbox);
+  const fiber = sandbox.DMP_FIBER({ visibleModelConfigs: sandbox.DMP_FIXTURE.visibleModelConfigs });
+  body.appendChild(fiber.button);
+  vm.runInNewContext(fs.readFileSync(path.resolve(__dirname, '../media/picker.js'), 'utf8'), sandbox);
+
+  const openPicker = async () => {
+    clickTrigger(winListeners, fiber.button);
+    await flush();
+    const opened = body.querySelector('.dmp-panel');
+    assert.ok(opened, 'picker panel opened');
+    return opened;
+  };
+  const closePicker = async () => {
+    clickTrigger(winListeners, fiber.button);
+    await flush();
+    assert.equal(body.querySelector('.dmp-panel'), null, 'picker panel closed');
+  };
+  const card = (panel, key) => {
+    const found = panel.querySelector('[data-dmp-key="' + key + '"]');
+    assert.ok(found, key + ' card rendered');
+    return found;
+  };
+  const effort = (node, label) => [...node.querySelectorAll('.dmp-eff button')]
+    .find(button => button.textContent === label);
+
+  let panel = await openPicker();
+  const max = effort(card(panel, 'swe|2|'), 'Max');
+  assert.ok(max, 'SWE-2 Max effort cell exists');
+  max.click();
+  await flush();
+  assert.equal(fiber.hostProps.selectedModels[0], 'swe-2-max');
+
+  card(panel, 'muse||wonder').click();
+  await flush();
+  assert.equal(fiber.hostProps.selectedModels[0], 'muse-wonder-high',
+    'selecting another card moves the live selection away from SWE-2');
+
+  await closePicker();
+  panel = await openPicker();
+  const reopenedSwe = card(panel, 'swe|2|');
+  assert.ok(effort(reopenedSwe, 'Max').classList.contains('dmp-on'),
+    'the reopened SWE-2 card shows the remembered Max effort');
+  reopenedSwe.click();
+  await flush();
+  assert.equal(fiber.hostProps.selectedModels[0], 'swe-2-max',
+    'clicking the reopened SWE-2 card selects Max rather than the default High');
+  let stored = JSON.parse(sandbox.localStorage.getItem(picker.LS_KEY));
+  assert.equal(stored.variant['single|swe|2||devin'].effort, 'Max');
+
+  await closePicker();
+  const terraDefault = 'dmp-magpie-gpt-6-1-terra-8';
+  fiber.hostProps.onModelSelect({ modelUid: terraDefault });
+  panel = await openPicker();
+  card(panel, 'muse||wonder').click();
+  await flush();
+  assert.equal(fiber.hostProps.selectedModels[0], 'muse-wonder-high');
+
+  await closePicker();
+  panel = await openPicker();
+  const terra = card(panel, 'terra|6.1|');
+  const activeEfforts = [...terra.querySelectorAll('.dmp-eff button')]
+    .filter(button => button.classList.contains('dmp-on')).map(button => button.textContent);
+  assert.deepEqual(activeEfforts, [], 'the null-effort BYOK default has no effort cell active');
+  terra.click();
+  await flush();
+  assert.equal(fiber.hostProps.selectedModels[0], terraDefault,
+    'clicking the reopened BYOK card selects the null-effort provider default');
+  stored = JSON.parse(sandbox.localStorage.getItem(picker.LS_KEY));
+  assert.equal(stored.variant['single|terra|6.1||b:magpie'].effort, null);
 });

@@ -362,6 +362,13 @@ function initialVariant(family, live, remembered) {
   return live || (remembered ? matchByEffortName(family, remembered.effort ?? null, remembered.toggles) : null) || defaultVariant(family);
 }
 
+// Stable per-family identity for card memory: native families share
+// 'devin', BYOK families use the provider id. A BYOK family seen before
+// /picker/state arrives has no provider id yet and gets no identity.
+function familyIdentity(family) {
+  return family?.byok ? (family.providerId ? 'b:' + family.providerId : null) : 'devin';
+}
+
 // Fusion candidates → merged model cards with per-provider families. BYOK
 // families are keyed by candidate.familyKey and use its modelId as the card
 // identity, exactly like single mode; native families use the matching
@@ -801,7 +808,7 @@ const LS_KEY = 'devin-model-picker:v1';
 const UNOFFICIAL_PAIR_HINT = '非官方配对：Fusion 的协作指令按官方组合调优，此组合下主模型可能承担更多工作、消耗更多主模型额度';
 
 const exportsMap = { cardName, effortLabel, filterNorm, filterMatch, cardKey, baseLabel,
-  vendorOf, VENDORS, groupCards, groupFusion, prefillFusion, defaultVariant, initialVariant,
+  vendorOf, VENDORS, groupCards, groupFusion, prefillFusion, defaultVariant, initialVariant, familyIdentity,
   matchVariant, exactVariant, dimRoles, aggregateFamily, toggleLabel, stripProvider,
   stripEffortSuffix, fusionSlotText, clipboardStatus, pairingTag, fusionPairLabel,
   triggerSelectionUid, triggerPairText, acceptTriggerTextNode, TRIGGER_LABEL_DELAYS,
@@ -1818,15 +1825,15 @@ function displayFamily(card, heldUids) {
 
 // Per-card local state: which effort + toggles the card would select. The
 // scope is part of the key so single-model memory never fights Fusion memory.
-const cardStateKey = (card, family, scope) => scope + '|' + card.cardKey + '|' + (family.providerName || '');
+const cardStateKey = (card, family, scope) => scope + '|' + card.cardKey + '|' + (familyIdentity(family) ?? 'b:?');
 function cardStateFor(card, family, scope, heldUids) {
   const key = cardStateKey(card, family, scope);
   if (!panelState.cardStates.has(key)) {
     const held = new Set((heldUids || []).filter(Boolean));
     const live = family.variants.find(variant => held.has(variant.uid));
-    const def = initialVariant(family, live, savedVariants()[key]);
+    const def = initialVariant(family, live, familyIdentity(family) ? savedVariants()[key] : null);
     panelState.cardStates.set(key, {
-      effortOrder: def?.effortOrder ?? family.cells[0]?.order ?? null,
+      effortOrder: def ? (def.effortOrder ?? null) : (family.cells[0]?.order ?? null),
       toggles: Object.fromEntries((family.toggles || []).map(tk => [tk, def?.toggles?.[tk] ?? 0])),
     });
   }
@@ -1888,7 +1895,7 @@ function buildUnifiedCard(card, index, located, state, mode) {
     // The current family mirrors the live variant's effort + toggles.
     cardState.effortOrder = live.effortOrder ?? cardState.effortOrder;
     for (const key of family.toggles || []) cardState.toggles[key] = live.toggles?.[key] ?? 0;
-    saveVariant(cardStateKey(card, family, scope), family, live);
+    if (familyIdentity(family)) saveVariant(cardStateKey(card, family, scope), family, live);
   }
   // Native billing tag for the variant the card would pick — the host's own
   // getCostTag word, shown instead of the generic free badge.
