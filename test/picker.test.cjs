@@ -8,7 +8,7 @@ const picker = require('../media/picker.js');
 
 test('picker.js exports pure helpers under node', () => {
   for (const key of ['cardName', 'effortLabel', 'filterNorm', 'groupCards', 'groupFusion', 'prefillFusion',
-    'defaultVariant', 'pairingTag', 'fusionPairLabel', 'triggerSelectionUid', 'triggerPairText',
+    'defaultVariant', 'initialVariant', 'pairingTag', 'fusionPairLabel', 'triggerSelectionUid', 'triggerPairText',
     'acceptTriggerTextNode', 'matchByEffortName', 'slotCardKey', 'reorderShared', 'dropSubset', 'migrateLegacyKeys']) {
     assert.equal(typeof picker[key], 'function', key);
   }
@@ -522,6 +522,28 @@ test('matchByEffortName matches names across family-local effort orders', () => 
   assert.equal(picker.matchByEffortName(toggled, 'High', { fast: 0 }).uid, 'plain');
   assert.equal(picker.matchByEffortName({ toggles: [], variants: [{ uid: 'off', effort: 'off', toggles: {} }] }, 'none', {}).uid, 'off',
     'none and off normalize to the same effort');
+});
+
+test('initialVariant prefers live, then the remembered effort and toggles, then the default', () => {
+  const family = { toggles: ['fast mode'], variants: [
+    { uid: 'medium', effort: 'Medium', effortOrder: 1, toggles: { 'fast mode': 0 }, isDefault: true },
+    { uid: 'high', effort: 'High', effortOrder: 2, toggles: { 'fast mode': 0 } },
+    { uid: 'max', effort: 'Max', effortOrder: 3, toggles: { 'fast mode': 0 } },
+    { uid: 'max-fast', effort: 'Max', effortOrder: 3, toggles: { 'fast mode': 1 } },
+    { uid: 'ultra-disabled', effort: 'Ultra', effortOrder: 4, toggles: { 'fast mode': 0 }, disabled: true },
+  ] };
+  assert.equal(picker.initialVariant(family, family.variants[1], { effort: 'max', toggles: {} }).uid, 'high',
+    'the live selection wins over the remembered pick');
+  assert.equal(picker.initialVariant(family, null, { effort: 'max', toggles: {} }).uid, 'max',
+    'a remembered effort wins over the isDefault medium');
+  assert.equal(picker.initialVariant(family, undefined, { effort: 'max', toggles: { 'fast mode': 1 } }).uid, 'max-fast',
+    'remembered toggles pick their exact same-effort variant');
+  assert.equal(picker.initialVariant(family, null, { effort: 'missing', toggles: {} }).uid, 'medium',
+    'an effort missing from the family falls back to the default');
+  assert.equal(picker.initialVariant(family, null, { effort: 'ultra', toggles: {} }).uid, 'medium',
+    'an effort whose only variant is disabled falls back to the default');
+  assert.equal(picker.initialVariant(family, null, null).uid, 'medium');
+  assert.equal(picker.initialVariant(family, null, undefined).uid, 'medium');
 });
 
 test('slotCardKey resolves occupancy across lead and sidekick candidate cards', () => {
@@ -1256,9 +1278,13 @@ test('DOM regression: trigger label clears data-devin-zh-skip on single model an
   assert.ok(panel, 'fixture panel opened');
   const conversionWrites = storageWrites;
   const convertedStorage = JSON.parse(sandbox.localStorage.getItem(picker.LS_KEY));
-  assert.equal(conversionWrites, 1, 'the first fusionPrefs conversion is the only initial storage write');
+  assert.equal(conversionWrites, 3, 'the initial writes are the fusionPrefs conversion plus both live variant memories');
   assert.equal(convertedStorage.fusionPrefs, undefined, 'the conversion write consumes fusionPrefs');
   assert.deepEqual(convertedStorage.fusionLegacy, { favorites: ['legacy||absent'], aliases: { 'legacy||absent': 'Legacy Absent' } });
+  assert.deepEqual(convertedStorage.variant, {
+    'fusion|opus|5.5||Devin': { effort: 'High', toggles: {} },
+    'fusion|swe|2||Devin': { effort: 'High', toggles: {} },
+  }, 'live fusion variants seed the remembered variant store');
   [...panel.querySelectorAll('.dmp-seg button')].find(b => b.textContent === '单模型').click();
   panel.querySelectorAll('.dmp-card').find(c =>
     c.querySelector('.dmp-name')?.textContent === 'SWE' && c.querySelector('.dmp-ver')?.textContent === '2' && !c.querySelector('.dmp-var')).click();
