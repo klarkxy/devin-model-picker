@@ -63,6 +63,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          set -o pipefail
           last=$(git describe --tags --abbrev=0 --match 'v*' HEAD 2>/dev/null || true)
           for sha in $(git rev-list --first-parent --reverse "${last:+$last..}HEAD"); do
             gh api "repos/$GITHUB_REPOSITORY/commits/$sha/pulls" \
@@ -97,6 +98,11 @@ jobs:
             git -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
               commit -am "Release v$V"
             if ! git push origin HEAD:main; then
+              git fetch -q origin main
+              if [ "$(git rev-parse origin/main)" = "$(git rev-parse HEAD~1)" ]; then
+                echo "::error::pushing the release commit failed although main did not move"
+                exit 1
+              fi
               echo "::notice::main moved during the release; the newer run releases these PRs"
               exit 0
             fi
