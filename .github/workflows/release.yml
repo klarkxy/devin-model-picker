@@ -43,3 +43,59 @@ jobs:
           else
             gh release create "$GITHUB_REF_NAME" "$VSIX" --title "$GITHUB_REF_NAME" --notes-from-tag
           fi
+  release:
+    needs: build
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    concurrency:
+      group: release
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: main
+          fetch-depth: 0
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - name: Merged PR
+        id: pr
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/pulls" \
+            --jq '[.[] | select(.merged_at != null and .base.ref == "main")][0] // empty' > "$RUNNER_TEMP/pr.json"
+          if [ -s "$RUNNER_TEMP/pr.json" ]; then echo "found=true" >> "$GITHUB_OUTPUT"
+          else echo "No merged PR for $GITHUB_SHA; skipping release"; fi
+      - name: Version
+        if: steps.pr.outputs.found == 'true'
+        id: version
+        run: |
+          v=$(node -p "require('./package.json').version")
+          if git rev-parse -q --verify "refs/tags/v$v" >/dev/null; then
+            npm version patch --no-git-tag-version >/dev/null
+            v=$(node -p "require('./package.json').version")
+            echo "bumped=true" >> "$GITHUB_OUTPUT"
+          fi
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+      - if: steps.pr.outputs.found == 'true'
+        run: npm test
+      - if: steps.pr.outputs.found == 'true'
+        run: npm run package
+      - name: Publish release
+        if: steps.pr.outputs.found == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          V: ${{ steps.version.outputs.version }}
+          BUMPED: ${{ steps.version.outputs.bumped }}
+        run: |
+          node scripts/release-notes.cjs "$RUNNER_TEMP/pr.json" > "$RUNNER_TEMP/notes.md"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if [ "$BUMPED" = "true" ]; then
+            git commit -am "Release v$V"
+            git push origin HEAD:main
+          fi
+          git tag -a --cleanup=verbatim -F "$RUNNER_TEMP/notes.md" "v$V"
+          git push origin "v$V"
+          gh release create "v$V" "devin-model-picker-$V.vsix" --title "v$V" --notes-file "$RUNNER_TEMP/notes.md"
