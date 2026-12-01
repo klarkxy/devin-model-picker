@@ -1,7 +1,8 @@
 'use strict';
 
-// Release notes for a merged PR: the body's `## Release notes` section (up to
+// Release notes for merged PRs: each body's `## Release notes` section (up to
 // the next `## ` heading, HTML comments stripped), else "- <title> (#<n>)".
+// Multiple PRs are joined with a blank line.
 function releaseNotes(pr) {
   const fallback = `- ${pr.title} (#${pr.number})`;
   if (pr.body == null) return fallback;
@@ -17,5 +18,12 @@ function releaseNotes(pr) {
   return section.join('\n').trim() || fallback;
 }
 
-module.exports = { releaseNotes };
-if (require.main === module) process.stdout.write(releaseNotes(JSON.parse(require('node:fs').readFileSync(process.argv[2], 'utf8'))) + '\n');
+function releaseNotesFor(prs) {
+  return prs.map(releaseNotes).join('\n\n');
+}
+
+module.exports = { releaseNotes, releaseNotesFor };
+if (require.main === module) {
+  const input = JSON.parse(require('node:fs').readFileSync(process.argv[2], 'utf8'));
+  process.stdout.write((Array.isArray(input) ? releaseNotesFor(input) : releaseNotes(input)) + '\n');
+}

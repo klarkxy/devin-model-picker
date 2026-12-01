@@ -1,7 +1,7 @@
 'use strict';
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { releaseNotes } = require('../scripts/release-notes.cjs');
+const { releaseNotes, releaseNotesFor } = require('../scripts/release-notes.cjs');
 
 const pr = body => ({ title: 'Fallback title', number: 42, body });
 
@@ -41,4 +41,16 @@ test('releaseNotes falls back for a null body', () => {
 
 test('releaseNotes matches the heading case-insensitively', () => {
   assert.equal(releaseNotes(pr('## rELeAsE NoTeS\n- case-insensitive\n')), '- case-insensitive');
+});
+
+test('releaseNotesFor joins multiple PR notes with a blank line', () => {
+  assert.equal(releaseNotesFor([
+    { title: 'Documented change', number: 7, body: '## Release notes\n- documented\n' },
+    { title: 'Fallback change', number: 8, body: null },
+  ]), '- documented\n\n- Fallback change (#8)');
+});
+
+test('releaseNotesFor with one PR equals releaseNotes for that PR', () => {
+  const single = { title: 'Single change', number: 9, body: '## Release notes\n- single\n' };
+  assert.equal(releaseNotesFor([single]), releaseNotes(single));
 });
