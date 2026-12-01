@@ -43,3 +43,69 @@ jobs:
           else
             gh release create "$GITHUB_REF_NAME" "$VSIX" --title "$GITHUB_REF_NAME" --notes-from-tag
           fi
+  release:
+    needs: build
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    concurrency:
+      group: release
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: main
+          fetch-depth: 0
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - name: Unreleased PRs
+        id: prs
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -o pipefail
+          last=$(git describe --tags --abbrev=0 --match 'v*' HEAD 2>/dev/null || true)
+          for sha in $(git rev-list --first-parent --reverse "${last:+$last..}HEAD"); do
+            gh api "repos/$GITHUB_REPOSITORY/commits/$sha/pulls" \
+              --jq '.[] | select(.merged_at != null and .base.ref == "main") | {number, title, body}'
+          done | jq -s 'unique_by(.number)' > "$RUNNER_TEMP/prs.json"
+          if [ "$(jq length "$RUNNER_TEMP/prs.json")" -gt 0 ]; then echo "found=true" >> "$GITHUB_OUTPUT"
+          else echo "No merged PRs since ${last:-the first commit}; skipping release"; fi
+      - name: Version
+        if: steps.prs.outputs.found == 'true'
+        id: version
+        run: |
+          v=$(node -p "require('./package.json').version")
+          if git rev-parse -q --verify "refs/tags/v$v" >/dev/null; then
+            npm version patch --no-git-tag-version >/dev/null
+            v=$(node -p "require('./package.json').version")
+            echo "bumped=true" >> "$GITHUB_OUTPUT"
+          fi
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+      - if: steps.prs.outputs.found == 'true'
+        run: npm test
+      - if: steps.prs.outputs.found == 'true'
+        run: npm run package
+      - name: Publish release
+        if: steps.prs.outputs.found == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          V: ${{ steps.version.outputs.version }}
+          BUMPED: ${{ steps.version.outputs.bumped }}
+        run: |
+          node scripts/release-notes.cjs "$RUNNER_TEMP/prs.json" > "$RUNNER_TEMP/notes.md"
+          if [ "$BUMPED" = "true" ]; then
+            git -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+              commit -am "Release v$V"
+            if ! git push origin HEAD:main; then
+              git fetch -q origin main
+              if [ "$(git rev-parse origin/main)" = "$(git rev-parse HEAD~1)" ]; then
+                echo "::error::pushing the release commit failed although main did not move"
+                exit 1
+              fi
+              echo "::notice::main moved during the release; the newer run releases these PRs"
+              exit 0
+            fi
+          fi
+          gh release create "v$V" "devin-model-picker-$V.vsix" --target "$(git rev-parse HEAD)" \
+            --title "v$V" --notes-file "$RUNNER_TEMP/notes.md"
