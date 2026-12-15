@@ -155,6 +155,22 @@ function stripProvider(label) {
   return index >= 0 ? raw.slice(index + 3) : raw;
 }
 
+// BYOK chip text. Catalog providerName once /picker/state is in; otherwise the
+// prefix of the visibleModelConfigs label using the same last " · " cut as
+// baseLabel, so a provider name that itself contains " · " is kept. Never "Devin".
+function byokProviderName(byokEntry, model) {
+  if (byokEntry) {
+    return byokEntry.providerName || String(byokEntry.label || '').split(' · ')[0] || 'BYOK';
+  }
+  const raw = String(model?.label || '');
+  const sep = raw.lastIndexOf(' · ');
+  return sep > 0 ? raw.slice(0, sep) : 'BYOK';
+}
+
+function familyProviderLabel(family) {
+  return family?.providerName || (family?.byok ? 'BYOK' : 'Devin');
+}
+
 function fusionSlotText(cand, ref) {
   let basis = cand?.familyLabel || '';
   if (!basis && cand?.label) basis = stripProvider(cand.label);
@@ -302,7 +318,7 @@ function groupCards(models, state) {
         : (effortDim ? effortDim[1].order : (EFFORT_ORDER[String(byokEffort).toLowerCase()] ?? 1e9)))
       : (effortDim ? effortDim[1].order : null);
     const toggles = Object.fromEntries(toggleDims.map(([key, val]) => [key, Number(val.order) || 0]));
-    const providerName = byokEntry ? (byokEntry.providerName || String(byokEntry.label || '').split(' · ')[0] || 'BYOK') : 'Devin';
+    const providerName = isByok ? byokProviderName(byokEntry, model) : 'Devin';
     const variant = {
       uid, label: String(model.label || uid), effort, effortOrder, toggles,
       disabled: model.disabled === true, disabledReason: model.disabledReason,
@@ -809,7 +825,7 @@ const UNOFFICIAL_PAIR_HINT = '非官方配对：Fusion 的协作指令按官方�
 
 const exportsMap = { cardName, effortLabel, filterNorm, filterMatch, cardKey, baseLabel,
   vendorOf, VENDORS, groupCards, groupFusion, prefillFusion, defaultVariant, initialVariant, familyIdentity,
-  matchVariant, exactVariant, dimRoles, aggregateFamily, toggleLabel, stripProvider,
+  matchVariant, exactVariant, dimRoles, aggregateFamily, toggleLabel, stripProvider, byokProviderName, familyProviderLabel,
   stripEffortSuffix, fusionSlotText, clipboardStatus, pairingTag, fusionPairLabel,
   triggerSelectionUid, triggerPairText, acceptTriggerTextNode, TRIGGER_LABEL_DELAYS,
   validDraft, pickFusionSlots, hidesCard, sanitizePrefs, mergePrefs, appendNewKeys, arrangeCards, applyCardDrop, dropModeFromRatio,
@@ -1938,8 +1954,8 @@ function buildUnifiedCard(card, index, located, state, mode) {
 
   const multiProvider = card.families.length > 1;
   const chip = multiProvider
-    ? el('button', 'dmp-prov', (family.providerName || 'Devin') + ' ▾')
-    : el('span', 'dmp-prov dmp-prov-static', family.providerName || 'Devin');
+    ? el('button', 'dmp-prov', familyProviderLabel(family) + ' ▾')
+    : el('span', 'dmp-prov dmp-prov-static', familyProviderLabel(family));
   chip.title = multiProvider ? '点击切换供应商' : '';
 
   const top = el('div', 'dmp-top');
@@ -2032,7 +2048,7 @@ function buildUnifiedCard(card, index, located, state, mode) {
       for (const old of node.querySelectorAll('.dmp-pop')) old.remove();
       const pop = el('div', 'dmp-pop');
       for (const fam of card.families) {
-        const item = el('button', fam === family ? 'dmp-on' : '', fam.providerName || 'Devin');
+        const item = el('button', fam === family ? 'dmp-on' : '', familyProviderLabel(fam));
         item.addEventListener('click', event2 => {
           event2.stopPropagation();
           pop.remove();
