@@ -64,6 +64,21 @@ with sync_playwright() as pw:
     check('clicking outside closes panel', page.locator(panel).count() == 0,
         str(page.locator(panel).count()))
 
+    page.click(trigger)
+    page.wait_for_selector(panel + '.dmp-open', timeout=3000)
+    page.click(trigger)
+    page.wait_for_timeout(300)
+    check('second trigger click closes panel without reopening', page.locator(panel).count() == 0,
+        str(page.locator(panel).count()))
+    check('second trigger click does not open native menu', page.locator(menu).count() == 0)
+
+    page.click(trigger)
+    page.wait_for_selector(panel + '.dmp-open', timeout=3000)
+    page.click('#composer', position={'x': 5, 'y': 5})
+    page.wait_for_timeout(300)
+    check('clicking the composer inside the shadow root closes panel', page.locator(panel).count() == 0,
+        str(page.locator(panel).count()))
+
     page.click('#trigger-icon')
     page.wait_for_timeout(300)
     check('clicking the nested-shadow icon in the trigger opens card panel', page.locator(panel + '.dmp-open').count() == 1)
@@ -112,6 +127,16 @@ with sync_playwright() as pw:
     pre_bound = page.evaluate("""document.getElementById('pre-host').shadowRoot
       .querySelector('#pre-trigger').hasAttribute('data-dmp-bound')""")
     check('pre-existing shadow root trigger binds', pre_bound)
+    page.mouse.click(20, 200)
+    page.wait_for_timeout(300)
+    page.click('#pre-trigger')
+    page.wait_for_selector(panel + '.dmp-open', timeout=3000)
+    check('clicking pre-existing root trigger opens card panel', page.locator(panel + '.dmp-open').count() == 1)
+    check('pre-existing root trigger click does not open native menu', page.locator(menu).count() == 0)
+    page.click('#pre-trigger')
+    page.wait_for_timeout(300)
+    check('second pre-existing root trigger click closes panel', page.locator(panel).count() == 0,
+        str(page.locator(panel).count()))
 
     cdp = ctx.new_cdp_session(page)
     def live_shadow_roots():
