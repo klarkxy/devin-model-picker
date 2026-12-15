@@ -3,6 +3,9 @@
 import json, sys, threading, http.server, functools, os, glob
 from playwright.sync_api import sync_playwright
 
+if hasattr(sys.stdout, 'reconfigure'):
+    sys.stdout.reconfigure(encoding='utf-8', errors='replace')
+
 def chromium_launch_kwargs():
     override = os.environ.get('DMP_CHROMIUM')
     if override:
@@ -75,7 +78,7 @@ with sync_playwright() as pw:
     swe.locator('.dmp-eff button', has_text='Flash').click()
     page.wait_for_timeout(250)
     swe = page.locator('.dmp-card', has_text='SWE-2').first
-    check('free effort shows free tag', swe.locator('.dmp-cost').inner_text() == 'free',
+    check('free effort shows free tag', swe.locator('.dmp-cost').inner_text() == '免费',
         swe.inner_text()[:120])
     check('free badge not duplicated', swe.locator('.dmp-free').count() == 0)
     swe.locator('.dmp-eff button').get_by_text('H', exact=True).click()

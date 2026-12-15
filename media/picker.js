@@ -1202,6 +1202,53 @@ function ensureStyle() {
   document.head.appendChild(styleNode);
 }
 
+// Open shadow roots: query/observe each one and give it the switch styles.
+let shadowSheet = null;
+function adoptShadowStyle(root) {
+  try {
+    if (!shadowSheet) {
+      shadowSheet = new CSSStyleSheet();
+      shadowSheet.replaceSync(CSS);
+    }
+    if (!root.adoptedStyleSheets.includes(shadowSheet)) {
+      root.adoptedStyleSheets = [...root.adoptedStyleSheets, shadowSheet];
+    }
+  } catch {}
+}
+
+const shadowRoots = new Set();
+function trackRoot(root) {
+  if (!root || shadowRoots.has(root)) return;
+  shadowRoots.add(root);
+  if (observer) observer.observe(root, { childList: true, subtree: true });
+  adoptShadowStyle(root);
+  scheduleBind();
+}
+function scanShadowRoots(node = document) {
+  for (const el of node.querySelectorAll('*')) {
+    if (el.shadowRoot) {
+      trackRoot(el.shadowRoot);
+      scanShadowRoots(el.shadowRoot);
+    }
+  }
+}
+function queryAll(selector) {
+  const found = [...document.querySelectorAll(selector)];
+  for (const root of shadowRoots) {
+    if (!root.host?.isConnected) continue;
+    found.push(...root.querySelectorAll(selector));
+  }
+  return found;
+}
+const eventOrigin = event => event?.composedPath?.()[0] || event?.target;
+function deepActiveElement() {
+  let active = document.activeElement;
+  for (let depth = 0; active?.shadowRoot?.activeElement && depth++ < 20;) {
+    active = active.shadowRoot.activeElement;
+  }
+  return active;
+}
+
 // Theme: relative luminance of the first mostly-opaque ancestor background
 // (translucent overlays like rgba(255,255,255,.05) say nothing about the theme)
 // walking up from the trigger (Devin's workbench body has no .dark class).
@@ -1216,7 +1263,7 @@ function isDark(anchor) {
         return lum < 0.5;
       }
       if (node === document.documentElement) break;
-      node = node.parentElement || null;
+      node = node.parentElement || node.getRootNode?.().host || null;
     }
   } catch {}
   return document.body?.classList.contains('dark')
@@ -1257,7 +1304,7 @@ function refreshLocated(final) {
   if (!panel || !panelState) return;
   let trigger = panelState.trigger;
   if (!trigger?.isConnected) {
-    trigger = [...document.querySelectorAll('button[aria-haspopup="menu"][data-dmp-bound]')]
+    trigger = queryAll('button[aria-haspopup="menu"][data-dmp-bound]')
       .find(button => button.isConnected && locateTrigger(button)) || null;
     if (!trigger) return;
     panelState.trigger = trigger;
@@ -2059,7 +2106,7 @@ function buildUnifiedCard(card, index, located, state, mode) {
       }
       node.appendChild(pop);
       const dismiss = event3 => {
-        if (!pop.contains(event3.target)) { pop.remove(); document.removeEventListener('pointerdown', dismiss, true); }
+        if (!pop.contains(eventOrigin(event3))) { pop.remove(); document.removeEventListener('pointerdown', dismiss, true); }
       };
       document.addEventListener('pointerdown', dismiss, true);
     });
@@ -2394,8 +2441,9 @@ function openPanel(trigger, located) {
 
   const onDocDown = event => {
     if (!panel) return;
-    if (panelState?.menu && !panelState.menu.contains(event.target)) closeMenu();
-    if (!panel.contains(event.target) && event.target !== trigger && !trigger.contains(event.target)) closePanel();
+    const target = eventOrigin(event);
+    if (panelState?.menu && !panelState.menu.contains(target)) closeMenu();
+    if (!panel.contains(target) && target !== trigger && !trigger.contains(target)) closePanel();
   };
   const onKey = event => {
     if (!panelState) return;
@@ -2410,7 +2458,7 @@ function openPanel(trigger, located) {
       event.stopPropagation();
       return;
     }
-    const active = document.activeElement;
+    const active = deepActiveElement();
     if (panelState.menu) return;
     if (panelState.mode === 'providers') return;
     if (skipsPanelHotkeys(active)) return;
@@ -2530,7 +2578,7 @@ function menuOwner(fiber) {
     current = current.return;
   }
   if (!roots.length) return null;
-  for (const button of document.querySelectorAll('button[aria-haspopup="menu"][data-dmp-bound]')) {
+  for (const button of queryAll('button[aria-haspopup="menu"][data-dmp-bound]')) {
     const located = locateTrigger(button);
     if (located?.root && roots.includes(located.root)) return button;
   }
@@ -2538,7 +2586,7 @@ function menuOwner(fiber) {
 }
 
 function bindMenus() {
-  for (const menu of document.querySelectorAll('[role="menu"]')) {
+  for (const menu of queryAll('[role="menu"]')) {
     if (menu.querySelector('[data-dmp-native-switch]')) continue;
     const fiber = fiberOf(menu);
     if (!fiber) continue;
@@ -2546,7 +2594,7 @@ function bindMenus() {
     if (!owner) continue;
     menu.insertBefore(nativeSwitch(owner), menu.firstChild);
     const onNativeSelect = event => {
-      if (event?.target?.closest?.('[data-dmp-native-switch]')) return;
+      if (eventOrigin(event)?.closest?.('[data-dmp-native-switch]')) return;
       scheduleTriggerLabels();
       scheduleDelayedTriggerLabels();
     };
@@ -2564,7 +2612,7 @@ function bindMenus() {
 // label. Rewrite the trigger's first text node with that pair — idempotent,
 // so the characterData observer can fire freely without write loops.
 function refreshTriggerLabels() {
-  for (const button of document.querySelectorAll('button[aria-haspopup="menu"][data-dmp-bound]')) {
+  for (const button of queryAll('button[aria-haspopup="menu"][data-dmp-bound]')) {
     const located = locateTrigger(button);
     const host = located?.host;
     const uid = triggerSelectionUid(located, host);
@@ -2609,11 +2657,11 @@ function scheduleDelayedTriggerLabels() {
 function bind() {
   // Switches whose trigger React replaced are removed first so a stale entry
   // never lingers in a menu portal.
-  for (const sw of document.querySelectorAll('[data-dmp-native-switch]')) {
+  for (const sw of queryAll('[data-dmp-native-switch]')) {
     const owner = sw.__dmpTrigger;
     if (owner && !owner.isConnected) sw.remove();
   }
-  const buttons = document.querySelectorAll('button[aria-haspopup="menu"]:not([data-dmp-bound])');
+  const buttons = queryAll('button[aria-haspopup="menu"]:not([data-dmp-bound])');
   for (const button of buttons) {
     const fiber = fiberOf(button);
     if (!fiber) continue;
@@ -2625,14 +2673,14 @@ function bind() {
   }
   // The adjacent switch is the classic view's visible way back — it must exist
   // only while the native menu owns the trigger, never in cards view.
-  for (const button of document.querySelectorAll('button[aria-haspopup="menu"][data-dmp-bound]')) {
+  for (const button of queryAll('button[aria-haspopup="menu"][data-dmp-bound]')) {
     const near = sibling => sibling?.hasAttribute?.('data-dmp-native-switch');
     if (view === 'classic' && !near(button.previousElementSibling) && !near(button.nextElementSibling)) {
       button.parentElement?.insertBefore(nativeSwitch(button), button.nextSibling);
     }
   }
   if (view !== 'classic') {
-    for (const sw of document.querySelectorAll('[data-dmp-native-switch]')) {
+    for (const sw of queryAll('[data-dmp-native-switch]')) {
       if (!sw.closest('[role="menu"]')) sw.remove();
     }
   }
@@ -2650,8 +2698,9 @@ for (const type of ['pointerdown', 'mousedown', 'click']) {
   window.addEventListener(type, event => {
     // Our own switch entries must be handled before the trigger check —
     // their own listeners own the event.
-    if (event.target?.closest?.('[data-dmp-native-switch]')) return;
-    const button = event.target && event.target.closest ? event.target.closest('button[aria-haspopup="menu"][data-dmp-bound]') : null;
+    const target = eventOrigin(event);
+    if (target?.closest?.('[data-dmp-native-switch]')) return;
+    const button = target && target.closest ? target.closest('button[aria-haspopup="menu"][data-dmp-bound]') : null;
     if (!button) return;
     if (event.altKey) return; // escape hatch → native menu
     if (view === 'classic') return; // classic view → native menu
@@ -2667,8 +2716,9 @@ for (const type of ['pointerdown', 'mousedown', 'click']) {
 }
 window.addEventListener('keydown', event => {
   if (!['Enter', ' ', 'ArrowDown'].includes(event.key)) return;
-  if (event.target?.closest?.('[data-dmp-native-switch]')) return;
-  const button = event.target && event.target.closest ? event.target.closest('button[aria-haspopup="menu"][data-dmp-bound]') : null;
+  const target = eventOrigin(event);
+  if (target?.closest?.('[data-dmp-native-switch]')) return;
+  const button = target && target.closest ? target.closest('button[aria-haspopup="menu"][data-dmp-bound]') : null;
   if (!button || event.altKey) return;
   if (view === 'classic') return;
   if (!locateTrigger(button)) return;
@@ -2697,5 +2747,17 @@ const themeObserver = new MutationObserver(() => {
   }
 });
 if (document.body) themeObserver.observe(document.body, { attributes: true, attributeFilter: ['class'] });
+const originalAttachShadow = typeof Element === 'function' ? Element.prototype?.attachShadow : null;
+if (originalAttachShadow && !originalAttachShadow.__dmpShadowHook) {
+  const wrappedAttachShadow = function(init) {
+    const root = originalAttachShadow.apply(this, arguments);
+    if (init?.mode === 'open') trackRoot(root);
+    return root;
+  };
+  wrappedAttachShadow.__dmpShadowHook = true;
+  wrappedAttachShadow.__dmpOriginal = originalAttachShadow;
+  Element.prototype.attachShadow = wrappedAttachShadow;
+}
+scanShadowRoots();
 bind();
 })();
