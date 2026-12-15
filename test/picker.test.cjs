@@ -1397,7 +1397,7 @@ function mountShadowComposer(sandbox, { beforeRender } = {}) {
 
 test('DOM shadow: a trigger rendered into an open root after load opens, toggles and closes the card panel', async () => {
   const { createDomSandbox, flush } = createPickerDomHarness();
-  const { sandbox, body, userClick } = createDomSandbox();
+  const { sandbox, body, userClick, dispatch } = createDomSandbox();
   loadScript(sandbox, 'dev/fixture.js');
   loadScript(sandbox, 'media/picker.js');
   const { root, composer, fiber } = mountShadowComposer(sandbox);
@@ -1422,6 +1422,11 @@ test('DOM shadow: a trigger rendered into an open root after load opens, toggles
   userClick(composer);
   await flush();
   assert.equal(panelOpen(), false, 'a click elsewhere inside the same root closes the panel');
+
+  dispatch('keydown', fiber.button, { key: 'Enter' });
+  await flush();
+  assert.ok(panelOpen(), 'Enter on the shadow trigger opens the card panel');
+  assert.equal(nativeMenu(), null, 'Enter does not open the native menu');
 });
 
 test('DOM shadow: a root that exists before picker.js loads is found by the initial scan', async () => {
