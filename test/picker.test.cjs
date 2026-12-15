@@ -1374,3 +1374,65 @@ test('DOM: BYOK chips stay off Devin while /picker/state is missing or failed, t
   assert.ok(names.includes('Relay'));
   assert.ok(names.includes('Devin'));
 });
+
+// Devin's devin-desktop-shadow-dom host: an open root holding the composer
+// (with the model trigger) and the Base UI menu portal.
+const loadScript = (sandbox, file) =>
+  vm.runInNewContext(fs.readFileSync(path.resolve(__dirname, '..', file), 'utf8'), sandbox);
+function mountShadowComposer(sandbox, { beforeRender } = {}) {
+  const { document } = sandbox;
+  const host = document.createElement('div');
+  document.body.appendChild(host);
+  const root = host.attachShadow({ mode: 'open' });
+  beforeRender?.(root);
+  const composer = document.createElement('div');
+  const portal = document.createElement('div');
+  root.appendChild(composer);
+  root.appendChild(portal);
+  const fiber = sandbox.DMP_FIBER({ visibleModelConfigs: sandbox.DMP_FIXTURE.visibleModelConfigs }, portal);
+  composer.appendChild(fiber.button);
+  return { host, root, composer, portal, fiber };
+}
+
+test('DOM shadow: a trigger rendered into an open root after load opens, toggles and closes the card panel', async () => {
+  const { createDomSandbox, flush } = createPickerDomHarness();
+  const { sandbox, body, userClick } = createDomSandbox();
+  loadScript(sandbox, 'dev/fixture.js');
+  loadScript(sandbox, 'media/picker.js');
+  const { root, composer, fiber } = mountShadowComposer(sandbox);
+  await flush();
+  const panelOpen = () => !!body.querySelector('.dmp-panel');
+  const nativeMenu = () => root.querySelector('[data-native-menu]');
+
+  assert.ok(fiber.button.hasAttribute('data-dmp-bound'), 'the trigger inside the late root binds');
+  userClick(fiber.button);
+  await flush();
+  assert.ok(panelOpen(), 'clicking the shadow trigger opens the card panel');
+  assert.equal(nativeMenu(), null, 'the native menu stays closed');
+
+  userClick(fiber.button);
+  await flush();
+  assert.equal(panelOpen(), false, 'a second click on the trigger closes the panel and does not reopen it');
+  assert.equal(nativeMenu(), null);
+
+  userClick(fiber.button);
+  await flush();
+  assert.ok(panelOpen());
+  userClick(composer);
+  await flush();
+  assert.equal(panelOpen(), false, 'a click elsewhere inside the same root closes the panel');
+});
+
+test('DOM shadow: a root that exists before picker.js loads is found by the initial scan', async () => {
+  const { createDomSandbox, flush } = createPickerDomHarness();
+  const { sandbox, body, userClick } = createDomSandbox();
+  loadScript(sandbox, 'dev/fixture.js');
+  const { root, fiber } = mountShadowComposer(sandbox);
+  loadScript(sandbox, 'media/picker.js');
+  await flush();
+  assert.ok(fiber.button.hasAttribute('data-dmp-bound'), 'the pre-existing trigger binds');
+  userClick(fiber.button);
+  await flush();
+  assert.ok(body.querySelector('.dmp-panel'), 'clicking it opens the card panel');
+  assert.equal(root.querySelector('[data-native-menu]'), null);
+});

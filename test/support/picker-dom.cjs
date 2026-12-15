@@ -1,8 +1,10 @@
 'use strict';
 
 // Minimal DOM/window harness shared by the picker integration tests. The
-// selector engine intentionally covers only the tag/class/attribute/:not and
-// descendant shapes media/picker.js uses.
+// selector engine intentionally covers only the tag/class/attribute/:not/*
+// and descendant shapes media/picker.js uses. Open shadow roots are modelled
+// as nodeType 11 fragments that sit in their children's parentElement chain,
+// so closest()/contains() stop at the boundary like the real DOM does.
 function createPickerDomHarness() {
   const frames = [];
   const timers = [];
@@ -13,6 +15,7 @@ function createPickerDomHarness() {
     const nots = [];
     rest = rest.replace(/:not\(([^)]+)\)/g, (_, inner) => { nots.push(inner); return ''; });
     for (const neg of nots) if (matchSimple(node, neg)) return false;
+    if (rest[0] === '*') rest = rest.slice(1);
     const tagMatch = rest.match(/^[a-zA-Z0-9_-]+/);
     if (tagMatch) {
       if (node.tagName !== tagMatch[0].toUpperCase()) return false;
@@ -133,6 +136,7 @@ function createPickerDomHarness() {
         if (target === node) return true;
         return children.some(c => c.contains(target));
       },
+      matches(sel) { return node.nodeType === 1 && sel.split(',').some(s => matchSelector(node, s)); },
       closest(sel) {
         let cur = node;
         while (cur) {
@@ -186,15 +190,40 @@ function createPickerDomHarness() {
     return node;
   }
   const createDomSandbox = () => {
-    const head = makeNode(1, 'head');
-    const body = makeNode(1, 'body');
-    const htmlEl = makeNode(1, 'html');
+    // Per-sandbox Element so picker.js can wrap attachShadow like it does in
+    // the renderer, without leaking the wrapper into other sandboxes.
+    function Element() {}
+    const element = tag => Object.setPrototypeOf(makeNode(1, tag), Element.prototype);
+    const head = element('head');
+    const body = element('body');
+    const htmlEl = element('html');
     htmlEl.appendChild(head);
     htmlEl.appendChild(body);
     const store = new Map();
     const winListeners = new Map();
     const docListeners = new Map();
+    Element.prototype.attachShadow = function attachShadow(init) {
+      const root = makeNode(11);
+      Object.assign(root, { host: this, mode: init?.mode, adoptedStyleSheets: [], activeElement: null });
+      this.shadowRoot = init?.mode === 'open' ? root : null;
+      return root;
+    };
+    Element.prototype.getRootNode = function getRootNode() {
+      let top = this;
+      while (top.parentElement) top = top.parentElement;
+      return top === htmlEl ? s.document : top;
+    };
+    Object.defineProperty(Element.prototype, 'parentNode', { get() { return this.parentElement; } });
+    Object.defineProperty(Element.prototype, 'isConnected', {
+      get() {
+        let root = this.getRootNode();
+        while (root?.host) root = root.host.getRootNode();
+        return root === s.document;
+      },
+    });
     const s = {
+      Element,
+      CSSStyleSheet: class { replaceSync(text) { this.cssText = String(text); } },
       console: { log() {}, warn() {}, error() {} },
       Response,
       AbortSignal,
@@ -223,7 +252,7 @@ function createPickerDomHarness() {
         head,
         body,
         activeElement: null,
-        createElement: tag => makeNode(1, tag),
+        createElement: element,
         createTextNode: text => makeNode(3, text),
         getElementById: id => htmlEl.querySelector('#' + id),
         querySelector: sel => htmlEl.querySelector(sel),
@@ -254,7 +283,39 @@ function createPickerDomHarness() {
     s.window = s;
     s.globalThis = s;
     s.self = s;
-    return { sandbox: s, body, winListeners };
+
+    // A browser-shaped dispatch: window capture, document capture, then the
+    // composed path bubbling up from `node`. Window and document listeners see
+    // event.target retargeted to the outermost shadow host, exactly as in
+    // Chromium; only composedPath() reaches inside the roots.
+    const dispatch = (type, node, init = {}) => {
+      const path = [];
+      let target = node;
+      for (let cur = node; cur; cur = cur.parentElement || cur.host || null) {
+        path.push(cur);
+        if (cur.nodeType === 11) target = cur.host;
+      }
+      if (path[path.length - 1] === htmlEl) path.push(s.document, s);
+      let stopped = false;
+      const ev = { type, target, altKey: false, ...init, composedPath: () => path.slice(),
+        defaultPrevented: false,
+        preventDefault() { ev.defaultPrevented = true; },
+        stopPropagation() { stopped = true; },
+        stopImmediatePropagation() { stopped = true; } };
+      for (const list of [winListeners, docListeners]) {
+        for (const fn of [...(list.get(type) || [])]) { fn(ev); if (stopped) return ev; }
+      }
+      for (const cur of path) {
+        if (cur === s.document || cur === s) break;
+        cur.dispatchEvent(ev);
+        if (stopped) break;
+      }
+      return ev;
+    };
+    const userClick = (node, init) => {
+      for (const type of ['pointerdown', 'mousedown', 'click']) dispatch(type, node, init);
+    };
+    return { sandbox: s, body, winListeners, dispatch, userClick };
   };
 
   const flush = async () => {
