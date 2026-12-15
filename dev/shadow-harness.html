@@ -47,6 +47,10 @@
   host.id = 'shadow-host';
   document.body.appendChild(host);
   const root = host.attachShadow({ mode: 'open' });
+  // Lit-style hosts assign adoptedStyleSheets right after attachShadow returns.
+  const hostSheet = new CSSStyleSheet();
+  hostSheet.replaceSync(':host{display:block}');
+  root.adoptedStyleSheets = [hostSheet];
   const composer = document.createElement('div');
   composer.id = 'composer';
   composer.textContent = 'composer mock ';
@@ -62,6 +66,11 @@
   made.button.id = 'shadow-trigger';
   composer.appendChild(made.button);
   window.__dmpRoot = root;
+  // An unrelated component root: it must never receive the picker CSS.
+  const plainHost = document.createElement('div');
+  plainHost.id = 'plain-host';
+  document.body.appendChild(plainHost);
+  plainHost.attachShadow({ mode: 'open' }).textContent = 'unrelated component';
 </script>
 </body>
 </html>

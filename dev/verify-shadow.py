@@ -90,6 +90,8 @@ with sync_playwright() as pw:
       return sw ? getComputedStyle(sw).fontSize : '';
     })()""")
     check('adopted stylesheet styles shadow switch', font_size == '10px', font_size)
+    plain_sheets = page.evaluate("document.getElementById('plain-host').shadowRoot.adoptedStyleSheets.length")
+    check('unrelated shadow root gets no picker CSS', plain_sheets == 0, str(plain_sheets))
     page.screenshot(path=SHOTS + '/shadow-classic-switch.png')
 
     page.evaluate("""document.getElementById('shadow-host').shadowRoot
@@ -100,6 +102,27 @@ with sync_playwright() as pw:
     pre_bound = page.evaluate("""document.getElementById('pre-host').shadowRoot
       .querySelector('#pre-trigger').hasAttribute('data-dmp-bound')""")
     check('pre-existing shadow root trigger binds', pre_bound)
+
+    cdp = ctx.new_cdp_session(page)
+    def live_shadow_roots():
+        cdp.send('HeapProfiler.collectGarbage')
+        proto = cdp.send('Runtime.evaluate', {'expression': 'ShadowRoot.prototype', 'objectGroup': 'dmp-gc'})
+        found = cdp.send('Runtime.queryObjects', {'prototypeObjectId': proto['result']['objectId'], 'objectGroup': 'dmp-gc'})
+        count = cdp.send('Runtime.callFunctionOn', {'objectId': found['objects']['objectId'],
+            'functionDeclaration': 'function() { return this.length; }', 'returnByValue': True})['result']['value']
+        cdp.send('Runtime.releaseObjectGroup', {'objectGroup': 'dmp-gc'})
+        return count
+    roots_before = live_shadow_roots()
+    page.evaluate('''() => { for (let i = 0; i < 200; i++) {
+      const host = document.createElement('div');
+      document.body.appendChild(host);
+      host.attachShadow({ mode: 'open' });
+      host.remove();
+    } }''')
+    page.wait_for_timeout(300)
+    roots_after = live_shadow_roots()
+    check('200 dropped shadow roots are garbage collected', roots_after <= roots_before,
+        '%d -> %d' % (roots_before, roots_after))
 
     check('no console errors', len(errors) == 0, '; '.join(errors[:5]))
     browser.close()

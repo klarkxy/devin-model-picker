@@ -1202,9 +1202,13 @@ function ensureStyle() {
   document.head.appendChild(styleNode);
 }
 
-// Open shadow roots: query/observe each one and give it the switch styles.
+// Open shadow roots: query and observe each one. Held weakly so roots of
+// short-lived components can be collected. The picker CSS goes only into roots
+// that hold a switch (see bind), re-adopted on every pass because a host may
+// replace adoptedStyleSheets after attachShadow returns.
 let shadowSheet = null;
 function adoptShadowStyle(root) {
+  if (!root?.host) return;
   try {
     if (!shadowSheet) {
       shadowSheet = new CSSStyleSheet();
@@ -1217,11 +1221,12 @@ function adoptShadowStyle(root) {
 }
 
 const shadowRoots = new Set();
+const trackedRoots = new WeakSet();
 function trackRoot(root) {
-  if (!root || shadowRoots.has(root)) return;
-  shadowRoots.add(root);
+  if (!root || trackedRoots.has(root)) return;
+  trackedRoots.add(root);
+  shadowRoots.add(new WeakRef(root));
   if (observer) observer.observe(root, { childList: true, subtree: true });
-  adoptShadowStyle(root);
   scheduleBind();
 }
 function scanShadowRoots(node = document) {
@@ -1234,7 +1239,9 @@ function scanShadowRoots(node = document) {
 }
 function queryAll(selector) {
   const found = [...document.querySelectorAll(selector)];
-  for (const root of shadowRoots) {
+  for (const ref of shadowRoots) {
+    const root = ref.deref();
+    if (!root) { shadowRoots.delete(ref); continue; }
     if (!root.host?.isConnected) continue;
     found.push(...root.querySelectorAll(selector));
   }
@@ -2685,6 +2692,7 @@ function bind() {
     }
   }
   bindMenus();
+  for (const sw of queryAll('[data-dmp-native-switch]')) adoptShadowStyle(sw.getRootNode?.());
   refreshTriggerLabels();
 }
 let bindScheduled = false;
