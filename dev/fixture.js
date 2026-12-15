@@ -308,9 +308,10 @@
 
   // Fake React fiber chain: button → trigger wrapper → host → LocalModelPicker.
   // The trigger also behaves like the real component: pointer/click/keyboard
-  // events that reach it open a native menu, portaled to <body> with the
-  // picker's own root props on its fiber chain.
-  window.DMP_FIBER = root => {
+  // events that reach it open a native menu with the picker's own root props
+  // on its fiber chain. The menu is portaled to <body>, or to portalContainer
+  // when given (dev/shadow-harness.html passes one inside its shadow root).
+  window.DMP_FIBER = (root, portalContainer) => {
     const selected = [];
     const log = document.getElementById('dmp-harness-log');
     let menuEl = null;
@@ -337,7 +338,7 @@
         menuEl.__reactFiber$menu = { memoizedProps: menuProps, alternate: null,
           return: { memoizedProps: pickerProps, return: null } };
         menuEl.__reactProps$menu = menuProps;
-        document.body.appendChild(menuEl);
+        (portalContainer || document.body).appendChild(menuEl);
       } else if (!open && menuEl) {
         menuEl.remove();
         menuEl = null;

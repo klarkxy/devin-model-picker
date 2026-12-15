@@ -1,0 +1,81 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>devin-model-picker shadow harness</title>
+<style>
+  body { margin:0; font:13px/1.5 -apple-system,"Segoe UI",sans-serif; background:#f4f5f7; color:#1f2329; }
+  #shadow-host, #pre-host { position:fixed; display:block; box-sizing:border-box;
+    background:#10141b; color:#e7e9ec; border:1px solid #444c; border-radius:12px; padding:14px 16px; }
+  #shadow-host { left:5%; right:35%; bottom:28px; }
+  #pre-host { right:5%; top:72px; width:300px; }
+  #shadow-host button, #pre-host button { font-size:13px; }
+  #dmp-harness-log { position:fixed; top:12px; right:12px; width:360px; max-height:38vh;
+    overflow:auto; white-space:pre-wrap; font:11px ui-monospace,Consolas,monospace;
+    border:1px solid #8884; border-radius:8px; padding:8px; opacity:.85; }
+</style>
+</head>
+<body>
+<pre id="dmp-harness-log">shadow harness log</pre>
+<script src="./fixture.js"></script>
+<script>
+  // This root exists before picker.js loads, exercising the initial scan.
+  const preHost = document.createElement('div');
+  preHost.id = 'pre-host';
+  document.body.appendChild(preHost);
+  const preRoot = preHost.attachShadow({ mode: 'open' });
+  const preComposer = document.createElement('div');
+  preComposer.id = 'pre-composer';
+  const prePortal = document.createElement('div');
+  prePortal.id = 'pre-menu-portal';
+  const preNativeStyle = document.createElement('style');
+  preNativeStyle.textContent = 'button{background:transparent;color:inherit;border:1px solid #8886;border-radius:8px;padding:5px 12px}';
+  preRoot.append(preNativeStyle, preComposer, prePortal);
+  const preMade = window.DMP_FIBER({
+    visibleModelConfigs: window.DMP_FIXTURE.visibleModelConfigs,
+    pickerProps: {},
+  }, prePortal);
+  preMade.button.id = 'pre-trigger';
+  preComposer.appendChild(preMade.button);
+  window.__dmpPreRoot = preRoot;
+</script>
+<script src="../media/picker.js"></script>
+<script>
+  // Devin's order: picker.js is already loaded when the webapp host attaches
+  // its open shadow root and renders the trigger inside it.
+  const host = document.createElement('div');
+  host.id = 'shadow-host';
+  document.body.appendChild(host);
+  const root = host.attachShadow({ mode: 'open' });
+  // Lit-style hosts assign adoptedStyleSheets right after attachShadow returns.
+  const hostSheet = new CSSStyleSheet();
+  hostSheet.replaceSync(':host{display:block}');
+  root.adoptedStyleSheets = [hostSheet];
+  const composer = document.createElement('div');
+  composer.id = 'composer';
+  composer.textContent = 'composer mock ';
+  const portal = document.createElement('div');
+  portal.id = 'menu-portal';
+  const nativeStyle = document.createElement('style');
+  nativeStyle.textContent = 'button{background:transparent;color:inherit;border:1px solid #8886;border-radius:8px;padding:5px 12px}';
+  root.append(nativeStyle, composer, portal);
+  const made = window.DMP_FIBER({
+    visibleModelConfigs: window.DMP_FIXTURE.visibleModelConfigs,
+    pickerProps: {},
+  }, portal);
+  made.button.id = 'shadow-trigger';
+  // An icon component with its own open root inside the trigger.
+  const icon = document.createElement('span');
+  icon.id = 'trigger-icon';
+  icon.attachShadow({ mode: 'open' }).innerHTML = '<b style="display:inline-block;padding:0 6px">&#9662;</b>';
+  made.button.appendChild(icon);
+  composer.appendChild(made.button);
+  window.__dmpRoot = root;
+  // An unrelated component root: it must never receive the picker CSS.
+  const plainHost = document.createElement('div');
+  plainHost.id = 'plain-host';
+  document.body.appendChild(plainHost);
+  plainHost.attachShadow({ mode: 'open' }).textContent = 'unrelated component';
+</script>
+</body>
+</html>
