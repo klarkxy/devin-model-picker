@@ -756,33 +756,41 @@ test('single-mode families know they are BYOK from the uid even before /picker/s
 test('BYOK provider chips never fall through to Devin when picker state is missing or empty', () => {
   const prefixed = { modelUid: 'dmp-workbuddy-minimax-1', label: 'WorkBuddy · MiniMax M2' };
   const bare = { modelUid: 'dmp-trae-minimax-1', label: 'MiniMax M2' };
+  const dotted = { modelUid: 'dmp-relay-opus-1', label: 'Relay · Pro · Claude Opus 5.5' };
   const native = { modelUid: 'minimax-native', label: 'MiniMax M2', familyUid: 'fam-mm' };
   for (const state of [null, undefined, {}, { byok: {} }]) {
-    const cards = picker.groupCards([prefixed, bare, native], state);
+    const cards = picker.groupCards([prefixed, bare, dotted, native], state);
     const families = cards.flatMap(card => card.families);
     const workbuddy = families.find(family => family.variants.some(variant => variant.uid === prefixed.modelUid));
     const trae = families.find(family => family.variants.some(variant => variant.uid === bare.modelUid));
+    const relayPro = families.find(family => family.variants.some(variant => variant.uid === dotted.modelUid));
     const nativeFamily = families.find(family => family.variants.some(variant => variant.uid === native.modelUid));
     assert.equal(workbuddy.byok, true);
     assert.equal(workbuddy.providerName, 'WorkBuddy', `prefix survives ${JSON.stringify(state)}`);
     assert.notEqual(workbuddy.providerName, 'Devin');
     assert.equal(trae.byok, true);
     assert.equal(trae.providerName, 'BYOK', 'a dmp- uid with no Provider · prefix still is not Devin');
+    assert.equal(relayPro.byok, true);
+    assert.equal(relayPro.providerName, 'Relay · Pro',
+      'a provider name that itself contains · is kept before state loads');
     assert.equal(nativeFamily.byok, false);
     assert.equal(nativeFamily.providerName, 'Devin');
     assert.equal(picker.familyProviderLabel(workbuddy), 'WorkBuddy');
     assert.equal(picker.familyProviderLabel(trae), 'BYOK');
+    assert.equal(picker.familyProviderLabel(relayPro), 'Relay · Pro');
     assert.equal(picker.familyProviderLabel(nativeFamily), 'Devin');
   }
   const loaded = picker.groupCards([prefixed], { byok: {
-    'dmp-workbuddy-minimax-1': { providerId: 'workbuddy', providerName: 'WorkBuddy',
+    'dmp-workbuddy-minimax-1': { providerId: 'workbuddy', providerName: 'WorkBuddy Cloud',
       modelId: 'minimax-m2', label: 'WorkBuddy · MiniMax M2', effort: null },
   } });
-  assert.equal(loaded.flatMap(card => card.families).find(family => family.byok).providerName, 'WorkBuddy');
+  assert.equal(loaded.flatMap(card => card.families).find(family => family.byok).providerName, 'WorkBuddy Cloud',
+    'loaded catalog providerName wins over the visible label prefix');
   assert.equal(picker.byokProviderName(
-    { providerName: 'Trae', label: 'Trae · MiniMax M2' }, prefixed), 'Trae');
+    { providerName: 'Trae · 新名', label: 'Trae · MiniMax M2' }, prefixed), 'Trae · 新名');
   assert.equal(picker.byokProviderName(undefined, prefixed), 'WorkBuddy');
   assert.equal(picker.byokProviderName(undefined, bare), 'BYOK');
+  assert.equal(picker.byokProviderName(undefined, dotted), 'Relay · Pro');
   assert.equal(picker.byokProviderName({ label: 'Relay · Opus' }, prefixed), 'Relay');
   assert.equal(picker.familyProviderLabel({ byok: true }), 'BYOK');
   assert.equal(picker.familyProviderLabel({ byok: false }), 'Devin');
@@ -1299,8 +1307,8 @@ test('DOM: BYOK chips stay off Devin while /picker/state is missing or failed, t
     assert.ok(chip, key + ' has a source chip');
     return chip;
   };
-  const assertByokChip = (panel, message) => {
-    assert.equal(chipOf(panel, byokOnlyKey).textContent, 'Magpie', message);
+  const assertByokChip = (panel, expected, message) => {
+    assert.equal(chipOf(panel, byokOnlyKey).textContent, expected, message);
     assert.ok(!chipOf(panel, byokOnlyKey).textContent.includes('Devin'), message);
     assert.ok(chipOf(panel, nativeOnlyKey).textContent.startsWith('Devin'), 'native chips still say Devin');
   };
@@ -1325,29 +1333,44 @@ test('DOM: BYOK chips stay off Devin while /picker/state is missing or failed, t
       if (stateMode === 'fail') throw new TypeError('fetch failed');
       if (stateMode === 'http-fail') return new sandbox.Response('nope', { status: 500 });
     }
-    return rawFetch(url, options);
+    const response = await rawFetch(url, options);
+    if (String(url).endsWith('/picker/state') && stateMode === 'ok') {
+      const data = JSON.parse(await response.text());
+      for (const entry of Object.values(data.byok || {})) {
+        if (entry.providerId === 'magpie') entry.providerName = 'Magpie Cloud';
+      }
+      return new sandbox.Response(JSON.stringify(data), { status: 200 });
+    }
+    return response;
   };
 
   let panel = await openPicker();
-  assertByokChip(panel, 'missing-state BYOK chip uses the visibleModelConfigs label prefix');
+  assertByokChip(panel, 'Magpie', 'missing-state BYOK chip uses the visibleModelConfigs label prefix');
   await closePicker();
 
   stateMode = 'fail';
   panel = await openPicker();
-  assertByokChip(panel, 'thrown /picker/state still does not paint Devin on BYOK');
+  assertByokChip(panel, 'Magpie', 'thrown /picker/state still does not paint Devin on BYOK');
   await closePicker();
 
   stateMode = 'http-fail';
   panel = await openPicker();
-  assertByokChip(panel, 'non-OK /picker/state still does not paint Devin on BYOK');
+  assertByokChip(panel, 'Magpie', 'non-OK /picker/state still does not paint Devin on BYOK');
   await closePicker();
 
   stateMode = 'ok';
   panel = await openPicker();
-  assertByokChip(panel, 'loaded state keeps the real provider name');
+  assertByokChip(panel, 'Magpie Cloud',
+    'loaded catalog providerName wins over the still-old visible label prefix');
   const opus = panel.querySelector('[data-dmp-key="opus|5.5|"]');
   assert.ok(opus?.querySelector('.dmp-prov'), 'source chip is still rendered once state loads');
   const prov = opus.querySelector('.dmp-prov');
-  assert.ok(prov.textContent.includes('▾') || prov.classList.contains('dmp-prov-static'),
-    'the source chip or dropdown is still present');
+  assert.ok(prov.textContent.includes('▾'), 'the unified Opus card keeps its source dropdown');
+  prov.click();
+  const pop = opus.querySelector('.dmp-pop');
+  assert.ok(pop, 'clicking the source chip opens the provider dropdown');
+  const names = pop.querySelectorAll('button').map(button => button.textContent);
+  assert.ok(names.includes('Magpie Cloud'), 'dropdown lists the catalog providerName');
+  assert.ok(names.includes('Relay'));
+  assert.ok(names.includes('Devin'));
 });

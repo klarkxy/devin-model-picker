@@ -156,13 +156,14 @@ function stripProvider(label) {
 }
 
 // BYOK chip text. Catalog providerName once /picker/state is in; otherwise the
-// "Provider · " prefix on the visibleModelConfigs label. Never "Devin".
+// prefix of the visibleModelConfigs label using the same last " · " cut as
+// baseLabel, so a provider name that itself contains " · " is kept. Never "Devin".
 function byokProviderName(byokEntry, model) {
   if (byokEntry) {
     return byokEntry.providerName || String(byokEntry.label || '').split(' · ')[0] || 'BYOK';
   }
   const raw = String(model?.label || '');
-  const sep = raw.indexOf(' · ');
+  const sep = raw.lastIndexOf(' · ');
   return sep > 0 ? raw.slice(0, sep) : 'BYOK';
 }
 
