@@ -1247,7 +1247,16 @@ function queryAll(selector) {
   }
   return found;
 }
-const eventOrigin = event => event?.composedPath?.()[0] || event?.target;
+// closest() and contains() stop at every shadow boundary. The composed path
+// does not, so a trigger with a shadow-root icon inside still matches.
+function eventPath(event) {
+  const path = event?.composedPath?.() || [];
+  if (path.length) return path;
+  for (let node = event?.target; node; node = node.parentNode || (node.nodeType === 11 ? node.host : null)) path.push(node);
+  return path;
+}
+const pathClosest = (event, selector) => eventPath(event).find(node => node.matches?.(selector)) || null;
+const pathHas = (event, node) => eventPath(event).includes(node);
 function deepActiveElement() {
   let active = document.activeElement;
   for (let depth = 0; active?.shadowRoot?.activeElement && depth++ < 20;) {
@@ -2113,7 +2122,7 @@ function buildUnifiedCard(card, index, located, state, mode) {
       }
       node.appendChild(pop);
       const dismiss = event3 => {
-        if (!pop.contains(eventOrigin(event3))) { pop.remove(); document.removeEventListener('pointerdown', dismiss, true); }
+        if (!pathHas(event3, pop)) { pop.remove(); document.removeEventListener('pointerdown', dismiss, true); }
       };
       document.addEventListener('pointerdown', dismiss, true);
     });
@@ -2448,9 +2457,8 @@ function openPanel(trigger, located) {
 
   const onDocDown = event => {
     if (!panel) return;
-    const target = eventOrigin(event);
-    if (panelState?.menu && !panelState.menu.contains(target)) closeMenu();
-    if (!panel.contains(target) && target !== trigger && !trigger.contains(target)) closePanel();
+    if (panelState?.menu && !pathHas(event, panelState.menu)) closeMenu();
+    if (!pathHas(event, panel) && !pathHas(event, trigger)) closePanel();
   };
   const onKey = event => {
     if (!panelState) return;
@@ -2601,7 +2609,7 @@ function bindMenus() {
     if (!owner) continue;
     menu.insertBefore(nativeSwitch(owner), menu.firstChild);
     const onNativeSelect = event => {
-      if (eventOrigin(event)?.closest?.('[data-dmp-native-switch]')) return;
+      if (pathClosest(event, '[data-dmp-native-switch]')) return;
       scheduleTriggerLabels();
       scheduleDelayedTriggerLabels();
     };
@@ -2706,9 +2714,8 @@ for (const type of ['pointerdown', 'mousedown', 'click']) {
   window.addEventListener(type, event => {
     // Our own switch entries must be handled before the trigger check —
     // their own listeners own the event.
-    const target = eventOrigin(event);
-    if (target?.closest?.('[data-dmp-native-switch]')) return;
-    const button = target && target.closest ? target.closest('button[aria-haspopup="menu"][data-dmp-bound]') : null;
+    if (pathClosest(event, '[data-dmp-native-switch]')) return;
+    const button = pathClosest(event, 'button[aria-haspopup="menu"][data-dmp-bound]');
     if (!button) return;
     if (event.altKey) return; // escape hatch → native menu
     if (view === 'classic') return; // classic view → native menu
@@ -2724,9 +2731,8 @@ for (const type of ['pointerdown', 'mousedown', 'click']) {
 }
 window.addEventListener('keydown', event => {
   if (!['Enter', ' ', 'ArrowDown'].includes(event.key)) return;
-  const target = eventOrigin(event);
-  if (target?.closest?.('[data-dmp-native-switch]')) return;
-  const button = target && target.closest ? target.closest('button[aria-haspopup="menu"][data-dmp-bound]') : null;
+  if (pathClosest(event, '[data-dmp-native-switch]')) return;
+  const button = pathClosest(event, 'button[aria-haspopup="menu"][data-dmp-bound]');
   if (!button || event.altKey) return;
   if (view === 'classic') return;
   if (!locateTrigger(button)) return;

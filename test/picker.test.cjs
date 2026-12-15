@@ -1483,3 +1483,28 @@ test('DOM shadow: tracking a shadow root does not keep a dropped component alive
   gc();
   assert.equal(dropped.deref(), undefined, 'the removed host and its root are garbage collected');
 });
+
+test('DOM shadow: an icon with its own shadow root inside the trigger still opens and closes the card panel', async () => {
+  const { createDomSandbox, flush } = createPickerDomHarness();
+  const { sandbox, body, userClick } = createDomSandbox();
+  loadScript(sandbox, 'dev/fixture.js');
+  loadScript(sandbox, 'media/picker.js');
+  const { root, fiber } = mountShadowComposer(sandbox);
+  const icon = sandbox.document.createElement('span');
+  fiber.button.appendChild(icon);
+  const glyph = sandbox.document.createElement('i');
+  icon.attachShadow({ mode: 'open' }).appendChild(glyph);
+  await flush();
+  const panelOpen = () => !!body.querySelector('.dmp-panel');
+  const nativeMenu = () => root.querySelector('[data-native-menu]');
+
+  userClick(glyph);
+  await flush();
+  assert.ok(panelOpen(), 'clicking the icon opens the card panel');
+  assert.equal(nativeMenu(), null, 'the native menu stays closed');
+
+  userClick(glyph);
+  await flush();
+  assert.equal(panelOpen(), false, 'a second click on the icon closes the panel and does not reopen it');
+  assert.equal(nativeMenu(), null);
+});

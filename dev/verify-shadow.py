@@ -64,6 +64,16 @@ with sync_playwright() as pw:
     check('clicking outside closes panel', page.locator(panel).count() == 0,
         str(page.locator(panel).count()))
 
+    page.click('#trigger-icon')
+    page.wait_for_timeout(300)
+    check('clicking the nested-shadow icon in the trigger opens card panel', page.locator(panel + '.dmp-open').count() == 1)
+    check('nested-shadow icon click does not open native menu', page.locator(menu).count() == 0)
+    page.click('#trigger-icon')
+    page.wait_for_timeout(300)
+    check('second icon click closes panel without reopening', page.locator(panel).count() == 0,
+        str(page.locator(panel).count()))
+    check('second icon click does not open native menu', page.locator(menu).count() == 0)
+
     page.click(trigger, modifiers=['Alt'])
     page.wait_for_selector(menu, timeout=3000)
     menu_in_root = page.evaluate("""!!document.getElementById('shadow-host').shadowRoot

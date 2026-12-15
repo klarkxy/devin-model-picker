@@ -64,6 +64,11 @@
     pickerProps: {},
   }, portal);
   made.button.id = 'shadow-trigger';
+  // An icon component with its own open root inside the trigger.
+  const icon = document.createElement('span');
+  icon.id = 'trigger-icon';
+  icon.attachShadow({ mode: 'open' }).innerHTML = '<b style="display:inline-block;padding:0 6px">&#9662;</b>';
+  made.button.appendChild(icon);
   composer.appendChild(made.button);
   window.__dmpRoot = root;
   // An unrelated component root: it must never receive the picker CSS.
